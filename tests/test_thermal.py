@@ -101,3 +101,37 @@ def test_estimate_savings_scales_with_hours():
 
     kwh_zero, _ = estimate_savings(None, hours_avoided=-1.0)
     assert kwh_zero == 0.0
+
+
+def test_fit_model_returns_none_when_features_degenerate(tmp_path):
+    # Daemon-produced rows never carry windows_open/hvac_active, so the vent
+    # and HVAC features are identically zero. That must read as "no model",
+    # not a fitted model of all-zero coefficients.
+    base = datetime(2024, 6, 15, tzinfo=timezone.utc)
+    rows = [
+        Observation(
+            ts=base + timedelta(minutes=15 * i),
+            indoor_f=72.0 + 0.01 * i,
+            outdoor_f=60.0 + (i % 7),
+            wind_mph=0, rain_pct=0, action="no_change",
+            windows_open=None, hvac_active=None,
+        )
+        for i in range(MIN_SAMPLES + 10)
+    ]
+    assert fit_model(rows) is None
+
+
+def test_load_observations_orders_chronologically_across_dst(tmp_path):
+    # Around the DST fall-back the lexicographic ISO order and the
+    # chronological order disagree; loading must return chronological.
+    conn = connect(tmp_path / "db.sqlite")
+    later = datetime.fromisoformat("2024-11-03T01:30:00-06:00")   # 07:30 UTC
+    earlier = datetime.fromisoformat("2024-11-03T01:45:00-05:00")  # 06:45 UTC
+    for ts in (later, earlier):
+        log_observation(conn, Observation(
+            ts=ts, indoor_f=70.0, outdoor_f=60.0,
+            wind_mph=0, rain_pct=0, action="no_change",
+            windows_open=None, hvac_active=None,
+        ))
+    obs = load_observations(conn)
+    assert [o.ts for o in obs] == [earlier, later]

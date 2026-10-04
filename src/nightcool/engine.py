@@ -291,7 +291,7 @@ def decide_actions(
             if close_at <= open_moment.timestamp:
                 return Recommendation(
                     "no_change", [], None, None,
-                    "Open window would overshoot the comfort floor immediately.",
+                    "Cooling window would close as soon as it opens; not worth it.",
                 )
             return Recommendation(
                 action="open",

@@ -166,3 +166,65 @@ def test_static_index_served(client):
     r = c.get("/")
     assert r.status_code == 200
     assert "NightCool" in r.text
+
+
+def test_post_schedule_home_all_day_false_preserves_leave_at(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text("{}")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+location: {latitude: 39, longitude: -104, timezone: UTC}
+windows: [{id: w, name: W, exposure: exposed, security: secure}]
+schedule:
+  mon: {target_f: 68, leave_at: "07:30"}
+""".strip()
+    )
+    from nightcool.config import load_config
+    cfg = load_config(config_path)
+    provider = MockWeatherProvider(_forecast(datetime(2024, 6, 15, 14, tzinfo=timezone.utc)))
+    app = create_app(cfg, state, config_path=config_path, provider=provider)
+    with TestClient(app) as c:
+        r = c.post("/api/schedule/mon", json={"home_all_day": False})
+        assert r.status_code == 200
+    import yaml
+    raw = yaml.safe_load(config_path.read_text())
+    assert raw["schedule"]["mon"]["leave_at"].startswith("07:30")
+
+
+def test_savings_hours_come_from_timestamps_not_row_counts(client):
+    # Every poll logs the standing recommendation, so an 8-hour open window
+    # is ~32 "open" rows; savings must count elapsed open time, not rows.
+    c, _, cfg, _ = client
+    from nightcool.thermal import Observation, ThermalModel, connect, log_observation
+
+    conn = connect(Path(cfg.web.data_log_path))
+    base = datetime(2024, 6, 15, 2, 0, tzinfo=timezone.utc)
+    rows = [
+        (base, "open"),
+        (base + timedelta(minutes=15), "open"),
+        (base + timedelta(minutes=30), "close"),
+        # A gap of 3 hours after an "open" row means the daemon was down;
+        # it must not be counted as open time.
+        (base + timedelta(hours=4), "open"),
+        (base + timedelta(hours=7), "no_change"),
+    ]
+    for ts, action in rows:
+        log_observation(conn, Observation(
+            ts=ts, indoor_f=70.0, outdoor_f=60.0,
+            wind_mph=0, rain_pct=0, action=action,
+            windows_open=None, hvac_active=None,
+        ))
+    conn.close()
+
+    dummy = ThermalModel(
+        alpha_ventilation=1.0, beta_solar=0.1, gamma_hvac=-5.0,
+        sample_count=5, duration_hours=7.0, r_squared=0.9,
+    )
+    with patch("nightcool.web.app.fit_model", return_value=dummy):
+        r = c.get("/api/savings")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["open_hours_counted"] == 0.5
+    from nightcool.thermal import AC_KW_INPUT
+    assert body["kwh_saved"] == AC_KW_INPUT * 0.5

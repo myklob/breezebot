@@ -80,3 +80,37 @@ def test_run_once_dedups_repeated_open(tmp_path, capsys):
     stored = json.loads(state_path.read_text())
     assert stored["last_action"] == "open"
     assert (tmp_path / "data.sqlite").exists()
+
+
+def test_notify_write_keeps_state_changes_made_during_send(tmp_path):
+    # notifier.send() can rewrite the state file (web-push pruning), and the
+    # web UI can add a subscription mid-cycle. run_once must not clobber
+    # those with the state it read at the top of the cycle.
+    state_path = tmp_path / "state.json"
+    cfg = _make_cfg(tmp_path)
+    st: dict = {}
+    set_indoor_temp(st, 71.0, datetime.now())
+    write_state(state_path, st)
+
+    fake_now = datetime(2024, 6, 15, 14, 0, tzinfo=timezone.utc)
+    provider = MockWeatherProvider(_cool_forecast(fake_now))
+
+    from nightcool.state import add_subscription, read_state
+
+    class SideEffectNotifier:
+        def send(self, title: str, body: str) -> None:
+            current = read_state(state_path)
+            add_subscription(current, {"endpoint": "https://push/added-during-send"})
+            write_state(state_path, current)
+
+    with patch("nightcool.daemon.datetime") as dt, \
+         patch("nightcool.daemon.make_notifier", return_value=SideEffectNotifier()):
+        dt.now.return_value = fake_now
+        dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+        rec = run_once(cfg, state_path, provider=provider)
+
+    assert rec.action == "open"
+    stored = json.loads(state_path.read_text())
+    assert stored["last_action"] == "open"
+    endpoints = [s["endpoint"] for s in stored.get("push_subscriptions", [])]
+    assert "https://push/added-during-send" in endpoints

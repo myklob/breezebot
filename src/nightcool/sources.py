@@ -119,11 +119,15 @@ class NestSource(IndoorTempSource):
             )
             r.raise_for_status()
             token = r.json()["access_token"]
-            self._access_token = token
-            return token
+        except httpx.HTTPError as e:
+            raise SourceUnavailable(f"nest token refresh failed: {e}") from e
+        except (KeyError, ValueError) as e:
+            raise SourceUnavailable(f"nest token response malformed: {e}") from e
         finally:
             if self._client is None:
                 client.close()
+        self._access_token = token
+        return token
 
     def current_temperature(self) -> float:
         self._ensure_complete()

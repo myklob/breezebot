@@ -80,3 +80,44 @@ def test_read_indoor_with_fallback_returns_provenance(tmp_path):
     val, name = read_indoor_with_fallback(src, fallback_f=71.5)
     assert val == 71.5
     assert name == "fallback"
+
+
+def test_nest_token_refresh_failure_falls_back(tmp_path):
+    # A failing token endpoint must surface as SourceUnavailable so the
+    # fallback chain engages instead of the poll cycle dying.
+    class FailingClient:
+        def post(self, *a, **kw):
+            import httpx
+            raise httpx.ConnectError("boom")
+
+    from nightcool.sources import NestSource
+    cfg = NestConfig(
+        project_id="p", client_id="c", client_secret="s",
+        refresh_token="r", device_id="d",
+    )
+    src = NestSource(cfg, client=FailingClient())
+    with pytest.raises(SourceUnavailable):
+        src.current_temperature()
+    val, name = read_indoor_with_fallback(src, fallback_f=70.5)
+    assert (val, name) == (70.5, "fallback")
+
+
+def test_nest_token_response_missing_key_falls_back():
+    class BadTokenClient:
+        def post(self, *a, **kw):
+            class R:
+                status_code = 200
+                def raise_for_status(self):
+                    pass
+                def json(self):
+                    return {"not_access_token": "x"}
+            return R()
+
+    from nightcool.sources import NestSource
+    cfg = NestConfig(
+        project_id="p", client_id="c", client_secret="s",
+        refresh_token="r", device_id="d",
+    )
+    src = NestSource(cfg, client=BadTokenClient())
+    with pytest.raises(SourceUnavailable):
+        src.current_temperature()

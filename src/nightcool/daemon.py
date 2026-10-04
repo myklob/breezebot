@@ -133,6 +133,9 @@ def run_once(
         notifier = _build_notifier(cfg, state_path)
         title, body = format_notification(rec)
         notifier.send(title, body)
+        # send() may prune dead push subscriptions (rewriting the state file),
+        # and the web UI may have added one since our read; write on fresh state.
+        state = read_state(state_path)
         set_last_action(state, rec.action, now)
         write_state(state_path, state)
         logger.info("Notified: %s — %s", title, body)
