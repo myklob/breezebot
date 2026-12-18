@@ -1,0 +1,51 @@
+{
+  "comfort_first": {
+    "key": "comfort_first",
+    "name": "Comfort first",
+    "tagline": "70–74°F, the ASHRAE 55 comfort band",
+    "description": "Cool the house toward 72°F and stop before it drops under 70°F. Fewer pings, never chilly.",
+    "target_f": 72.0,
+    "min_indoor_f": 70.0,
+    "min_tolerable_outdoor_f": 55.0,
+    "band_f": [
+      70.0,
+      74.0
+    ]
+  },
+  "energy_saver": {
+    "key": "energy_saver",
+    "name": "Energy saver",
+    "tagline": "Pre-cool to 68°F so the AC starts late",
+    "description": "Bank as much free cooling overnight as you can: down to 68°F, following the DOE's 68°F / 78°F setpoint guidance, so the house coasts well into the next afternoon.",
+    "target_f": 68.0,
+    "min_indoor_f": 64.0,
+    "min_tolerable_outdoor_f": 50.0,
+    "band_f": [
+      68.0,
+      78.0
+    ]
+  },
+  "cool_sleeper": {
+    "key": "cool_sleeper",
+    "name": "Cool sleeper",
+    "tagline": "65°F overnight for people who sleep cold",
+    "description": "Pull the bedroom down to 65°F overnight and let it drift back toward 70°F during the day.",
+    "target_f": 65.0,
+    "min_indoor_f": 62.0,
+    "min_tolerable_outdoor_f": 48.0,
+    "band_f": [
+      65.0,
+      70.0
+    ]
+  },
+  "custom": {
+    "key": "custom",
+    "name": "Custom",
+    "tagline": "Set every number yourself",
+    "description": "No preset applied. You choose the target, floor and limits.",
+    "target_f": null,
+    "min_indoor_f": null,
+    "min_tolerable_outdoor_f": null,
+    "band_f": null
+  }
+}

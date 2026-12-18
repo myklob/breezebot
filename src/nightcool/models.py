@@ -72,7 +72,7 @@ class DaySchedule(BaseModel):
     for weekends, days off, or WFH days.
     """
 
-    target_f: float = 65.0
+    target_f: float = Field(default=65.0, ge=40, le=100)
     leave_at: time | None = None
     home_all_day: bool = False
 
@@ -102,7 +102,7 @@ class ComfortFloor(BaseModel):
     is actually there.
     """
 
-    min_indoor_f: float = 60.0
+    min_indoor_f: float = Field(default=60.0, ge=0, le=100)
 
 
 class Prefs(BaseModel):
