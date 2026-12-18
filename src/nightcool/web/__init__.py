@@ -1,4 +1,4 @@
-"""HTTP API + PWA host for NightCool."""
+"""HTTP API + web app host."""
 from .app import create_app, run_server
 
 __all__ = ["create_app", "run_server"]

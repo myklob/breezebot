@@ -1,0 +1,385 @@
+"""Everything between "config and state on disk" and "one engine decision".
+
+The daemon, the web API and the CLI all need the same steps: find the
+house, work out its time zone, read the indoor temperature, fetch weather
+and air quality, load what the user was last told, and run the engine.
+`Runtime.snapshot()` does that once, in one place. The engine itself stays
+pure — all the I/O lives here and in `providers/`.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field, replace
+from datetime import datetime, tzinfo
+from pathlib import Path
+from typing import Any, Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .config import AppConfig, ConfigStore
+from .engine import Decision, HourlyForecast, WindowState, decide
+from .notifiers import Notifier, make_notifier
+from .providers.aqi import (
+    AqiProvider,
+    AqiReading,
+    AqiUnavailable,
+    apply_aqi,
+    make_aqi_provider,
+)
+from .providers.geocode import GeocodeError, GeocodeResult, geocode
+from .providers.indoor import make_source, read_indoor_with_fallback
+from .providers.weather import (
+    CachedWeatherProvider,
+    NWSProvider,
+    WeatherError,
+    WeatherProvider,
+)
+from .state import (
+    get_indoor_temp_or_none,
+    list_subscriptions,
+    read_state,
+    remove_subscription,
+    update_state,
+)
+
+
+logger = logging.getLogger("nightcool.runtime")
+
+# How much forecast to pull: enough to plan tonight and draw tomorrow.
+FORECAST_HOURS = 24
+
+_AUTO: Any = object()
+
+
+class SetupRequired(RuntimeError):
+    """The install has no location yet — setup hasn't been finished."""
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Something that degraded this snapshot without stopping it."""
+
+    source: str   # "weather" | "location" | "air_quality" | "config"
+    message: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """One consistent look at the house: inputs, and the decision they give."""
+
+    now: datetime
+    timezone: str | None
+    indoor_f: float
+    indoor_source: str
+    indoor_updated_at: str | None
+    forecast: list[HourlyForecast]
+    aqi: AqiReading | None
+    decision: Decision
+    window_state: WindowState
+    problems: list[Problem] = field(default_factory=list)
+
+
+def window_state_from(state: dict[str, Any], cfg: AppConfig) -> WindowState:
+    """Rebuild the engine's `WindowState` from state.json."""
+    last_action = state.get("last_action")
+    if last_action not in ("open", "close"):
+        last_action = None
+    open_windows = state.get("open_windows")
+    if open_windows is None:
+        # State written before per-window tracking: "open" meant all of them.
+        open_windows = [w.id for w in cfg.windows] if last_action == "open" else []
+    return WindowState(
+        last_action=last_action,
+        last_action_at=_parse_dt(state.get("last_action_time")),
+        open_windows=tuple(open_windows),
+        away_since=_parse_dt(state.get("away_since")),
+    )
+
+
+def window_state_into(state: dict[str, Any], ws: WindowState) -> None:
+    """Write a `WindowState` into the state dict."""
+    state["last_action"] = ws.last_action
+    state["last_action_time"] = ws.last_action_at.isoformat() if ws.last_action_at else None
+    state["open_windows"] = list(ws.open_windows)
+    state["away_since"] = ws.away_since.isoformat() if ws.away_since else None
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+class Runtime:
+    """Live access to one install: its config, its state, and its providers.
+
+    Providers are built lazily and rebuilt when the config they depend on
+    changes (a new address, the gust warning switched on, a different AQI
+    source), so a long-running process follows edits without a restart.
+    Pass `provider` / `aqi_provider` to pin fakes in tests.
+    """
+
+    def __init__(
+        self,
+        store: ConfigStore | AppConfig,
+        state_path: Path,
+        *,
+        provider: WeatherProvider | None = None,
+        aqi_provider: AqiProvider | None = _AUTO,
+        clock: Callable[[], datetime] | None = None,
+        geocoder: Callable[[str], GeocodeResult] = geocode,
+    ) -> None:
+        self.store = store if isinstance(store, ConfigStore) else ConfigStore(store)
+        self.state_path = Path(state_path)
+        self._fixed_provider = provider
+        self._fixed_aqi = aqi_provider
+        self._clock = clock
+        self._geocode = geocoder
+        self._weather: WeatherProvider | None = None
+        self._weather_key: tuple[Any, ...] | None = None
+        self._nws: NWSProvider | None = None
+        self._aqi: AqiProvider | None = None
+        self._aqi_key: tuple[Any, ...] | None = None
+        self._aqi_cache: dict[str, Any] = {}
+
+    # ---- config + state ------------------------------------------------
+
+    @property
+    def cfg(self) -> AppConfig:
+        return self.store.get()
+
+    def state(self) -> dict[str, Any]:
+        return read_state(self.state_path)
+
+    @property
+    def is_set_up(self) -> bool:
+        return self.cfg.location is not None
+
+    @property
+    def data_log_path(self) -> Path:
+        """Where the SQLite log lives; relative paths sit next to the state file."""
+        path = Path(self.cfg.web.data_log_path)
+        return path if path.is_absolute() else self.state_path.parent / path
+
+    # ---- location + time ------------------------------------------------
+
+    def coordinates(self) -> tuple[float, float]:
+        """(lat, lon) of the house, geocoding the address on first use.
+
+        Raises SetupRequired with no location, GeocodeError if the address
+        can't be resolved.
+        """
+        loc = self.cfg.location
+        if loc is None:
+            raise SetupRequired("No location is set yet. Finish setup in the app.")
+        if loc.latitude is not None and loc.longitude is not None:
+            return loc.latitude, loc.longitude
+        cache = self.state().get("location_cache") or {}
+        if cache.get("address") == loc.address and "latitude" in cache:
+            return float(cache["latitude"]), float(cache["longitude"])
+        result = self._geocode(loc.address or "")
+
+        def remember(state: dict[str, Any]) -> None:
+            state["location_cache"] = {
+                "address": loc.address,
+                "latitude": result.latitude,
+                "longitude": result.longitude,
+                "matched_address": result.matched_address,
+            }
+
+        update_state(self.state_path, remember)
+        return result.latitude, result.longitude
+
+    def _point_key(self) -> str | None:
+        try:
+            lat, lon = self.coordinates()
+        except (SetupRequired, GeocodeError):
+            return None
+        return f"{lat:.4f},{lon:.4f}"
+
+    def timezone_name(self) -> str | None:
+        """The house's IANA time zone: from config, else from the weather
+        service for these coordinates (remembered in state), else None."""
+        loc = self.cfg.location
+        if loc is not None and loc.timezone:
+            return loc.timezone
+        key = self._point_key()
+        if key is None:
+            return None
+        cache = self.state().get("nws_cache") or {}
+        if cache.get("point") == key and (cache.get("metadata") or {}).get("timezone"):
+            return cache["metadata"]["timezone"]
+        try:
+            name = self.weather().timezone()
+        except (WeatherError, GeocodeError, SetupRequired) as e:
+            logger.warning("Could not look up the time zone: %s", e)
+            return None
+        self._remember_nws_metadata()
+        return name
+
+    def tzinfo(self) -> tzinfo:
+        """The zone to keep time in; falls back to this machine's own."""
+        name = self.timezone_name()
+        if name:
+            try:
+                return ZoneInfo(name)
+            except (ZoneInfoNotFoundError, ValueError):
+                logger.warning("Unknown time zone %r; using the system zone", name)
+        local = datetime.now().astimezone().tzinfo
+        assert local is not None
+        return local
+
+    def now(self) -> datetime:
+        if self._clock is not None:
+            return self._clock()
+        return datetime.now(self.tzinfo())
+
+    # ---- providers -------------------------------------------------------
+
+    def weather(self) -> WeatherProvider:
+        if self._fixed_provider is not None:
+            return self._fixed_provider
+        lat, lon = self.coordinates()
+        gusts = self.cfg.warnings.warn_on_gusts
+        key = (round(lat, 4), round(lon, 4), gusts)
+        if self._weather is None or self._weather_key != key:
+            cache = self.state().get("nws_cache") or {}
+            metadata = cache.get("metadata") if cache.get("point") == f"{lat:.4f},{lon:.4f}" else None
+            self._nws = NWSProvider(lat, lon, include_gusts=gusts, metadata=metadata)
+            self._weather = CachedWeatherProvider(self._nws)
+            self._weather_key = key
+        return self._weather
+
+    def _remember_nws_metadata(self) -> None:
+        """Keep the resolved NWS gridpoint so later runs skip that lookup."""
+        if self._nws is None or self._nws.metadata is None:
+            return
+        point = f"{self._nws.latitude:.4f},{self._nws.longitude:.4f}"
+        metadata = self._nws.metadata
+
+        def remember(state: dict[str, Any]) -> None:
+            state["nws_cache"] = {"point": point, "metadata": metadata}
+
+        cached = self.state().get("nws_cache") or {}
+        if cached.get("point") != point or cached.get("metadata") != metadata:
+            update_state(self.state_path, remember)
+
+    def aqi_provider(self) -> AqiProvider | None:
+        if self._fixed_aqi is not _AUTO:
+            return self._fixed_aqi
+        gating = self.cfg.gating
+        key = (gating.max_aqi is None, gating.aqi_provider,
+               gating.airnow_api_key, gating.purpleair_api_key)
+        if self._aqi_key != key:
+            self._aqi = make_aqi_provider(gating, store=self._aqi_cache)
+            self._aqi_key = key
+        return self._aqi
+
+    def notifier(self) -> Notifier:
+        """The configured notification channel(s), wired to this state file."""
+        path = self.state_path
+
+        def prune(endpoint: str) -> None:
+            update_state(path, lambda st: remove_subscription(st, endpoint))
+
+        return make_notifier(
+            self.cfg.notifications,
+            state_path=path,
+            subscription_loader=lambda: list_subscriptions(read_state(path)),
+            prune_subscription=prune,
+        )
+
+    # ---- readings ----------------------------------------------------------
+
+    def indoor(self, state: dict[str, Any] | None = None) -> tuple[float, str]:
+        """(°F, source name) from the configured source, with fallback."""
+        state = self.state() if state is None else state
+        cfg = self.cfg.indoor_temp
+        source = make_source(cfg, lambda: get_indoor_temp_or_none(state))
+        return read_indoor_with_fallback(source, cfg.manual_default_f)
+
+    def forecast(
+        self, hours: int = FORECAST_HOURS
+    ) -> tuple[list[HourlyForecast], AqiReading | None, list[Problem]]:
+        """The hourly forecast with air quality stamped on, plus anything
+        that went wrong getting it. Weather failing is not an exception
+        here: the caller gets an empty forecast and a Problem."""
+        problems: list[Problem] = []
+        try:
+            hourly = self.weather().hourly_forecast(hours=hours)
+        except GeocodeError as e:
+            return [], None, [Problem("location", str(e))]
+        except WeatherError as e:
+            return [], None, [Problem("weather", str(e))]
+        self._remember_nws_metadata()
+
+        reading: AqiReading | None = None
+        provider = self.aqi_provider()
+        if provider is not None:
+            try:
+                lat, lon = self.coordinates()
+                reading = provider.current(lat, lon)
+            except (AqiUnavailable, GeocodeError) as e:
+                # Unknown air quality passes the gate (see HourlyForecast).
+                problems.append(Problem("air_quality", str(e)))
+        # The engine writes clock times into its messages straight from these
+        # timestamps, so put them on the house's clock whatever the provider sent.
+        tz = self.tzinfo()
+        hourly = [
+            replace(h, timestamp=h.timestamp.astimezone(tz)) if h.timestamp.tzinfo else h
+            for h in hourly
+        ]
+        return apply_aqi(hourly, reading), reading, problems
+
+    def window_state(self, state: dict[str, Any] | None = None) -> WindowState:
+        return window_state_from(self.state() if state is None else state, self.cfg)
+
+    def save_window_state(self, ws: WindowState) -> None:
+        update_state(self.state_path, lambda st: window_state_into(st, ws))
+
+    # ---- the whole picture -------------------------------------------------
+
+    def snapshot(self, *, hours: int = FORECAST_HOURS) -> Snapshot:
+        """Gather every input and run the engine once.
+
+        Raises SetupRequired if there's no location yet. Weather or air
+        quality being unreachable does not raise — see `Snapshot.problems`.
+        """
+        cfg = self.cfg
+        if cfg.location is None:
+            raise SetupRequired("No location is set yet. Finish setup in the app.")
+        problems: list[Problem] = []
+        if self.store.last_error:
+            problems.append(Problem("config", self.store.last_error))
+        state = self.state()
+        indoor_f, indoor_source = self.indoor(state)
+        forecast, reading, forecast_problems = self.forecast(hours)
+        problems.extend(forecast_problems)
+        now = self.now()
+        window_state = self.window_state(state)
+        decision = decide(
+            now,
+            cfg.schedule,
+            indoor_f,
+            forecast,
+            cfg.gating,
+            windows=cfg.windows,
+            prefs=cfg.prefs,
+            comfort_floor=cfg.comfort_floor,
+            warnings=cfg.warnings,
+            open_windows=window_state.open_windows,
+        )
+        return Snapshot(
+            now=now,
+            timezone=self.timezone_name(),
+            indoor_f=indoor_f,
+            indoor_source=indoor_source,
+            indoor_updated_at=state.get("indoor_temp_time"),
+            forecast=forecast,
+            aqi=reading,
+            decision=decision,
+            window_state=window_state,
+            problems=problems,
+        )
