@@ -56,7 +56,7 @@ def _run_once(rt: Runtime, notifier: Notifier | None) -> Decision:
     notify, new_state = advance(
         decision, snap.window_state, snap.now, schedule=cfg.schedule, prefs=cfg.prefs
     )
-    title, body = format_notification(decision, cfg.windows)
+    title, body = format_notification(decision, cfg.windows, snap.now)
     sent = False
     if notify:
         try:

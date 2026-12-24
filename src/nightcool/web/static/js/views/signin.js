@@ -150,6 +150,7 @@ export function renderSignIn(root, { session, notice = null, onSignedIn }) {
         submit.disabled = true;
         try {
           const result = await api.auth.magicSend(address);
+          mount(messages);   // An earlier error no longer applies.
           mount(form,
             h("div", { class: "notice ok" }, icon("mail", 16),
               h("span", null, `Check ${address} for a sign-in link. It works once and expires in 24 hours.`)),
@@ -194,15 +195,18 @@ export function renderSignIn(root, { session, notice = null, onSignedIn }) {
   }
 }
 
-/** After a successful sign-in, attach any method that was waiting. */
+/** After a successful sign-in, attach any method that was waiting.
+ *  Resolves true if one was attached. */
 export async function finishPendingLink() {
   const pending = pendingLink.get();
-  if (!pending) return;
+  if (!pending) return false;
   pendingLink.clear();
   try {
     await api.auth.link(pending.token);
     toast(`${METHOD_NAMES[pending.method] ? `Sign-in with ${METHOD_NAMES[pending.method]}` : "The new sign-in method"} is now connected to your account.`, "info", 5000);
+    return true;
   } catch (error) {
     toast(error.detail || "Couldn't connect the new sign-in method. Try again from the sign-in page.", "error", 7000);
+    return false;
   }
 }

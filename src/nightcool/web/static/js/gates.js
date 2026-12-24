@@ -66,6 +66,8 @@ export function headline(status) {
       return { ...base, tone: "quiet", eyebrow: "Setup", title: "Add a window" };
     case "windows_blocked":
       return { ...base, tone: "close", eyebrow: "Stay closed", title: "Keep the windows closed" };
+    case "at_target":
+      return { ...base, tone: "quiet", eyebrow: "All set", title: "Cool enough already" };
     default:
       return {
         ...base,
@@ -74,6 +76,31 @@ export function headline(status) {
         title: "Nothing to do right now",
       };
   }
+}
+
+/**
+ * Titles for the history list, one per event, in the order given (newest
+ * first, as the API returns them).
+ *
+ * The backend records every change in its advice, including "close" while
+ * the windows are already shut (it warmed up outside at 2 pm). Shown as
+ * "Close the windows" that reads like an instruction nobody was given, so
+ * those are worded "Keep the windows closed". Whether the windows were open
+ * is worked out from the messages that were actually sent.
+ */
+export function historyTitles(events) {
+  const titles = new Array(events.length);
+  let open = false;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    let title = humanizeTimes(event.title) || event.action;
+    if (event.action === "close" && !event.notified && !open) title = "Keep the windows closed";
+    if (event.notified && event.action === "open") open = true;
+    // A close that names windows shuts only those; the rest stay open.
+    if (event.notified && event.action === "close" && !(event.windows || []).length) open = false;
+    titles[i] = title;
+  }
+  return titles;
 }
 
 /** True when `deg` lies in the sector [from, to], which may wrap past north. */

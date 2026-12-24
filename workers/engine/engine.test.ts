@@ -108,7 +108,7 @@ function run(c: Case): void {
       expect(p.indoor_f).toBeCloseTo(want.indoor_f, 9);
     });
   } else {
-    const [title, body] = formatNotification(i.decision, i.windows);
+    const [title, body] = formatNotification(i.decision, i.windows, i.now ?? null);
     expect({ title, body }).toEqual(c.expected);
   }
 }

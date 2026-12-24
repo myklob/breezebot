@@ -2,6 +2,7 @@
 import { api } from "../api.js";
 import { h, mount } from "../dom.js";
 import { dayKey, fmtDate, fmtNum, fmtTime, humanizeTimes } from "../format.js";
+import { historyTitles } from "../gates.js";
 import { icon } from "../icons.js";
 
 const DAYS = 30;
@@ -12,15 +13,16 @@ function tile(label, value, unit) {
     h("div", { class: "metric-val" }, value, h("span", { class: "unit" }, unit)));
 }
 
-function eventRow(event, timeZone) {
+function eventRow(event, title, timeZone) {
   const temps = [
     event.outdoor_f !== null && event.outdoor_f !== undefined ? `${fmtNum(event.outdoor_f)}° out` : null,
     event.indoor_f !== null && event.indoor_f !== undefined ? `${fmtNum(event.indoor_f)}° in` : null,
   ].filter(Boolean).join(", ");
-  return h("li", { class: `event ${event.action}` },
+  const quiet = event.action === "close" && title === "Keep the windows closed";
+  return h("li", { class: `event ${quiet ? "wait_until" : event.action}` },
     h("span", { class: "dot", "aria-hidden": "true" }),
     h("div", { class: "body" },
-      h("div", { class: "title" }, event.title || event.action),
+      h("div", { class: "title" }, title),
       h("div", { class: "reason" }, humanizeTimes(event.reason)),
       h("div", { class: "when" },
         [fmtTime(event.ts, timeZone), temps, event.notified ? "notified" : null].filter(Boolean).join(" · ")),
@@ -50,12 +52,14 @@ export async function renderHistory(root) {
   }
 
   const summary = data.summary || {};
+  const events = data.events || [];
+  const titles = historyTitles(events);
   const groups = new Map();
-  for (const event of data.events || []) {
+  events.forEach((event, i) => {
     const key = dayKey(event.ts, timeZone);
     if (!groups.has(key)) groups.set(key, { label: fmtDate(event.ts, timeZone), events: [] });
-    groups.get(key).events.push(event);
-  }
+    groups.get(key).events.push({ event, title: titles[i] });
+  });
 
   mount(body,
     h("p", { class: "subtitle" }, `The last ${data.days} days.`),
@@ -67,7 +71,7 @@ export async function renderHistory(root) {
     groups.size
       ? [...groups.values()].map((group) => h("section", null,
           h("h2", { class: "label event-day" }, group.label),
-          h("ul", { style: { listStyle: "none", padding: 0 } }, group.events.map((e) => eventRow(e, timeZone)))))
+          h("ul", { style: { listStyle: "none", padding: 0 } }, group.events.map((e) => eventRow(e.event, e.title, timeZone)))))
       : h("div", { class: "empty" },
           h("p", null, "Nothing yet."),
           h("p", { class: "small muted" }, "Each time BreezeBot's advice changes, it's recorded here.")),

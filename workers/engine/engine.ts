@@ -41,6 +41,8 @@ import {
 
 // Don't pester the user about an opportunity more than this far in advance.
 export const OPEN_LOOKAHEAD_HOURS = 2;
+// An opening this close counts as "now"; further off, the notification says when.
+export const OPEN_SOON_MINUTES = 10;
 // Opening to air that's far above the day's target is wasted effort.
 export const USEFUL_DELTA_OVER_TARGET_F = 5.0;
 // Default first-order thermal rate (1/hour) with the windows open.
@@ -264,6 +266,19 @@ function hourPassesOpenCriteria(
       hour, indoorTempF, prefs, warnings, gating ?? defaultGating(), sectorGlobal, windowsOpen,
     ) === null
   );
+}
+
+/**
+ * True if a closed-up house is warm enough to be worth opening: warmer than
+ * the day's target, and clear of the comfort floor by the usual margin.
+ */
+function roomToCool(
+  indoorTempF: number,
+  targetF: number,
+  comfortFloor: ComfortFloor,
+  prefs: Prefs,
+): boolean {
+  return indoorTempF > Math.max(targetF, comfortFloor.min_indoor_f + prefs.hysteresis_f);
 }
 
 /**
@@ -498,6 +513,15 @@ export function decide(
     return decision("close", [], null, now, blockerNow.now_text, { cause: blockerNow.cause });
   }
 
+  if (!windowsOpen && !roomToCool(indoor, today.target_f, comfortFloor, prefs)) {
+    const reason =
+      indoor <= today.target_f
+        ? `Indoor ${fmt1(indoor)}°F is already at or below your ${fmt0(today.target_f)}°F target.`
+        : `Indoor ${fmt1(indoor)}°F is only ${fmt1(indoor - comfortFloor.min_indoor_f)}°F above your ` +
+          `${fmt0(comfortFloor.min_indoor_f)}°F comfort floor.`;
+    return decision("wait_until", [], null, null, reason, { cause: "at_target" });
+  }
+
   const partialClose = windowsToClose(openWindows, windows, current, now, warnings, sectorPerWindow);
 
   const [openIdx, usable, windowsBlocked] = findOpen(
@@ -701,16 +725,32 @@ export function advance(
   return [false, current];
 }
 
-/** The [title, body] to show for a decision. Titles are verbs. */
+/**
+ * The [title, body] to show for a decision. Titles are verbs.
+ *
+ * An OPEN can be issued up to `OPEN_LOOKAHEAD_HOURS` ahead. Pass `now` and
+ * the title says when: "Open the windows at 23:00".
+ */
 export function formatNotification(
   rec: Decision,
   windows: readonly Window[] = [],
+  now: LocalTime | null = null,
 ): [string, string] {
   const names = new Map(windows.map((w) => [w.id, w.name]));
   const listed = rec.eligible_windows.map((w) => names.get(w) ?? w).join(", ");
   const coversAll = rec.eligible_windows.length >= names.size;
   if (rec.action === "open") {
-    const title = coversAll || !listed ? "Open the windows" : `Open: ${listed}`;
+    const later =
+      now !== null && rec.open_at !== null && rec.open_at.epoch - now.epoch > OPEN_SOON_MINUTES * 60;
+    let title: string;
+    if (coversAll || !listed) {
+      title = "Open the windows";
+      if (later && rec.open_at !== null) title += ` at ${clockText(rec.open_at)}`;
+    } else if (later && rec.open_at !== null) {
+      title = `Open at ${clockText(rec.open_at)}: ${listed}`;
+    } else {
+      title = `Open: ${listed}`;
+    }
     return [title, [rec.reason, ...rec.warnings].join(" ")];
   }
   if (rec.action === "close") {
@@ -800,7 +840,10 @@ export function projectTimeline(
       isOpen = safe;
     } else {
       const targetF = forWeekday(sched, weekday(hour.timestamp)).target_f;
-      isOpen = safe && hour.temperature_f <= targetF + USEFUL_DELTA_OVER_TARGET_F;
+      isOpen =
+        safe &&
+        hour.temperature_f <= targetF + USEFUL_DELTA_OVER_TARGET_F &&
+        roomToCool(curT, targetF, comfortFloor, prefs);
     }
     points.push({
       timestamp: hour.timestamp, outdoor_f: hour.temperature_f, indoor_f: curT, windows_open: isOpen,

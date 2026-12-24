@@ -16,14 +16,22 @@ How a decision is reached, in order:
 1. No forecast                         -> WAIT_UNTIL
 2. Indoor at/below the comfort floor   -> CLOSE
 3. Air quality over the limit *now*    -> CLOSE
-4. A cooling window starts within the
+4. Windows shut and the house already
+   at its target (no room to cool)     -> WAIT_UNTIL
+5. A cooling window starts within the
    look-ahead (and a window is usable) -> OPEN (or a partial CLOSE first if a
                                           window you opened is no longer safe)
-5. A whole-house blocker applies now
+6. A whole-house blocker applies now
    (humid, wrong wind, too cold, warm) -> CLOSE
-6. A window you opened is unsafe now   -> CLOSE (just those windows)
-7. Otherwise                           -> WAIT_UNTIL (with the next window's
+7. A window you opened is unsafe now   -> CLOSE (just those windows)
+8. Otherwise                           -> WAIT_UNTIL (with the next window's
                                           start time when one is in view)
+
+The target is where cooling *starts* being worth it, not where it stops:
+once the windows are open they stay open down to the comfort floor, banking
+cool for the next day. Rule 4 is what keeps that from flapping. Without it,
+a house closed at its floor would be told to open again as soon as it
+drifted back up a tenth of a degree.
 """
 from __future__ import annotations
 
@@ -47,6 +55,8 @@ from .models import (
 
 # Don't pester the user about an opportunity more than this far in advance.
 OPEN_LOOKAHEAD_HOURS = 2
+# An opening this close counts as "now"; further off, the notification says when.
+OPEN_SOON_MINUTES = 10
 # Opening to air that's far above the day's target is wasted effort.
 USEFUL_DELTA_OVER_TARGET_F = 5.0
 # Default first-order thermal rate (1/hour) with the windows open.
@@ -256,6 +266,18 @@ def _hour_passes_open_criteria(
         )
         is None
     )
+
+
+def _room_to_cool(
+    indoor_temp_f: float, target_f: float, comfort_floor: ComfortFloor, prefs: Prefs
+) -> bool:
+    """True if a closed-up house is warm enough to be worth opening.
+
+    It has to be warmer than the day's target, and clear of the comfort
+    floor by the usual margin (which only matters when the floor has been
+    set close to, or above, the target).
+    """
+    return indoor_temp_f > max(target_f, comfort_floor.min_indoor_f + prefs.hysteresis_f)
 
 
 def _next_leave_or_wake(after: datetime, schedule: DailySchedule, prefs: Prefs) -> datetime:
@@ -500,6 +522,20 @@ def decide(
         return Decision(
             "close", [], None, now, blocker_now.now_text, cause=blocker_now.cause
         )
+
+    if not windows_open and not _room_to_cool(indoor, today.target_f, comfort_floor, prefs):
+        if indoor <= today.target_f:
+            reason = (
+                f"Indoor {indoor:.1f}°F is already at or below your "
+                f"{today.target_f:.0f}°F target."
+            )
+        else:
+            reason = (
+                f"Indoor {indoor:.1f}°F is only "
+                f"{indoor - comfort_floor.min_indoor_f:.1f}°F above your "
+                f"{comfort_floor.min_indoor_f:.0f}°F comfort floor."
+            )
+        return Decision("wait_until", [], None, None, reason, cause="at_target")
 
     partial_close = _windows_to_close(
         open_windows, windows, current, now, warnings, sector_per_window
@@ -768,14 +804,32 @@ def advance(
 
 
 def format_notification(
-    decision: Decision, windows: Sequence[Window] = ()
+    decision: Decision, windows: Sequence[Window] = (), now: datetime | None = None
 ) -> tuple[str, str]:
-    """The (title, body) to show for a decision. Titles are verbs."""
+    """The (title, body) to show for a decision. Titles are verbs.
+
+    An OPEN can be issued up to `OPEN_LOOKAHEAD_HOURS` ahead (so it arrives
+    before bedtime rather than during quiet hours). Pass `now` and the title
+    says when: "Open the windows at 23:00". Acting on a bare "Open the
+    windows" two hours early would let the warm evening air in.
+    """
     names = {w.id: w.name for w in windows}
     listed = ", ".join(names.get(w, w) for w in decision.eligible_windows)
     covers_all = len(decision.eligible_windows) >= len(names)
     if decision.action == "open":
-        title = "Open the windows" if covers_all or not listed else f"Open: {listed}"
+        later = (
+            now is not None
+            and decision.open_at is not None
+            and decision.open_at - now > timedelta(minutes=OPEN_SOON_MINUTES)
+        )
+        if covers_all or not listed:
+            title = "Open the windows"
+            if later:
+                title += f" at {decision.open_at:%H:%M}"
+        elif later:
+            title = f"Open at {decision.open_at:%H:%M}: {listed}"
+        else:
+            title = f"Open: {listed}"
         return title, " ".join([decision.reason, *decision.warnings])
     if decision.action == "close":
         title = "Close the windows" if covers_all or not listed else f"Close: {listed}"
@@ -873,6 +927,10 @@ def project_timeline(
             is_open = safe
         else:
             target_f = schedule.for_weekday(hour.timestamp.weekday()).target_f
-            is_open = safe and hour.temperature_f <= target_f + USEFUL_DELTA_OVER_TARGET_F
+            is_open = (
+                safe
+                and hour.temperature_f <= target_f + USEFUL_DELTA_OVER_TARGET_F
+                and _room_to_cool(cur_t, target_f, comfort_floor, prefs)
+            )
         points.append(TimelinePoint(hour.timestamp, hour.temperature_f, cur_t, is_open))
     return points

@@ -774,3 +774,120 @@ def test_timeline_honours_the_wind_sector_rules():
     )
     assert not any(p.windows_open for p in whole_house)
     assert all(p.windows_open for p in per_window)
+
+
+# ---- A closed-up house that is already cool enough ----
+
+def test_a_closed_house_at_its_target_is_not_told_to_open():
+    forecast = [make_hour(i, 60.0) for i in range(8)]
+    rec = _decide(66.0, forecast, [make_window()], target_f=68.0, floor=60.0)
+    assert (rec.action, rec.cause) == ("wait_until", "at_target")
+    assert rec.reason == "Indoor 66.0°F is already at or below your 68°F target."
+    assert rec.open_at is None and rec.eligible_windows == []
+    # Exactly at the target counts; a hair over does not.
+    assert _decide(68.0, forecast, [make_window()], target_f=68.0, floor=60.0).cause == "at_target"
+    assert _decide(68.1, forecast, [make_window()], target_f=68.0, floor=60.0).action == "open"
+
+
+def test_open_windows_keep_cooling_below_the_target_down_to_the_floor():
+    # The target is where cooling starts being worth it, not where it stops:
+    # an open house goes on banking cool until the comfort floor.
+    forecast = [make_hour(i, 58.0) for i in range(8)]
+    windows = [make_window()]
+    rec = _decide(66.0, forecast, windows, target_f=68.0, floor=62.0, open_windows=["br_west"])
+    assert (rec.action, rec.cause) == ("open", "cooling")
+    at_floor = _decide(62.0, forecast, windows, target_f=68.0, floor=62.0, open_windows=["br_west"])
+    assert (at_floor.action, at_floor.cause) == ("close", "comfort_floor")
+
+
+def test_no_reopening_right_after_a_comfort_floor_close():
+    # The 6 am flap: closed at the floor, the house drifts up two tenths of
+    # a degree, and it is still cold out. That must not be a new OPEN.
+    forecast = [make_hour(i, 58.0) for i in range(8)]
+    windows = [make_window()]
+    closed = _decide(63.9, forecast, windows, target_f=68.0, floor=64.0, open_windows=["br_west"])
+    assert (closed.action, closed.cause) == ("close", "comfort_floor")
+    for drifted in (64.1, 64.5, 66.0, 67.9):
+        rec = _decide(drifted, forecast, windows, target_f=68.0, floor=64.0)
+        assert (rec.action, rec.cause) == ("wait_until", "at_target"), drifted
+
+
+def test_a_floor_set_above_the_target_still_gets_a_margin():
+    # A contradictory setup (never below 70, but aim for 65) would otherwise
+    # flap around 70.0. The usual margin applies above the floor.
+    forecast = [make_hour(i, 60.0) for i in range(8)]
+    windows = [make_window()]
+    near = _decide(70.5, forecast, windows, target_f=65.0, floor=70.0, hysteresis=2.5)
+    assert (near.action, near.cause) == ("wait_until", "at_target")
+    assert near.reason == "Indoor 70.5°F is only 0.5°F above your 70°F comfort floor."
+    assert _decide(72.5, forecast, windows, target_f=65.0, floor=70.0, hysteresis=2.5).cause == "at_target"
+    assert _decide(72.6, forecast, windows, target_f=65.0, floor=70.0, hysteresis=2.5).action == "open"
+
+
+def test_smoke_now_still_outranks_being_at_the_target():
+    forecast = [make_hour(i, 60.0, aqi=180.0) for i in range(4)]
+    rec = _decide(66.0, forecast, [make_window()], target_f=68.0, max_aqi=100.0)
+    assert (rec.action, rec.cause) == ("close", "air_quality")
+
+
+def test_timeline_keeps_a_cool_house_closed():
+    forecast = [make_hour(i, 58.0) for i in range(6)]
+    cool = project_timeline(_every_day(68.0), 66.0, forecast, None, windows=[make_window()],
+                            comfort_floor=ComfortFloor(min_indoor_f=60))
+    assert [p.windows_open for p in cool] == [False] * 6
+    # Already open: the plan keeps going, as decide() does.
+    banking = project_timeline(_every_day(68.0), 66.0, forecast, None, windows=[make_window()],
+                               comfort_floor=ComfortFloor(min_indoor_f=60), windows_open_now=True)
+    assert banking[0].windows_open is True
+
+
+def test_timeline_does_not_flap_at_the_floor():
+    # Cold night, warm house: open, hit the floor, close, and stay closed
+    # while the house sits just above it.
+    forecast = [make_hour(i, 50.0) for i in range(12)]
+    points = project_timeline(_every_day(68.0), 76.0, forecast, None, windows=[make_window()],
+                              prefs=Prefs(min_tolerable_outdoor_f=45.0),
+                              comfort_floor=ComfortFloor(min_indoor_f=64))
+    opened = [p.windows_open for p in points]
+    assert opened[0] is True
+    first_close = opened.index(False)
+    assert not any(opened[first_close:]), opened
+
+
+# ---- An OPEN sent ahead of time says when ----
+
+def test_format_says_when_if_the_opening_is_still_ahead():
+    windows = [Window(id="a", name="Bedroom"), Window(id="b", name="Office")]
+    at_ten = BASE + timedelta(hours=2)
+    ahead = Decision("open", ["a", "b"], at_ten, None, "Cool at 22:00.")
+    assert format_notification(ahead, windows, BASE)[0] == "Open the windows at 22:00"
+    some = Decision("open", ["b"], at_ten, None, "Cool at 22:00.")
+    assert format_notification(some, windows, BASE)[0] == "Open at 22:00: Office"
+    # The body is unchanged.
+    assert format_notification(ahead, windows, BASE)[1] == "Cool at 22:00."
+
+
+def test_format_treats_the_next_ten_minutes_as_now():
+    windows = [Window(id="a", name="Bedroom"), Window(id="b", name="Office")]
+    both = Decision("open", ["a", "b"], BASE, None, "Cool out.")
+    one = Decision("open", ["b"], BASE, None, "Cool out.")
+    for minutes_before in (0, 10):
+        now = BASE - timedelta(minutes=minutes_before)
+        assert format_notification(both, windows, now)[0] == "Open the windows"
+        assert format_notification(one, windows, now)[0] == "Open: Office"
+    assert format_notification(both, windows, BASE - timedelta(minutes=11))[0] == (
+        "Open the windows at 20:00"
+    )
+    # The hour already started: plainly "now".
+    assert format_notification(both, windows, BASE + timedelta(minutes=30))[0] == "Open the windows"
+
+
+def test_format_without_a_clock_or_an_opening_time_is_the_bare_verb():
+    windows = [Window(id="a", name="Bedroom")]
+    later = Decision("open", ["a"], BASE + timedelta(hours=2), None, "Cool later.")
+    assert format_notification(later, windows)[0] == "Open the windows"
+    no_time = Decision("open", ["a"], None, None, "Cool out.")
+    assert format_notification(no_time, windows, BASE)[0] == "Open the windows"
+    # Closing is never "at": it is always about now.
+    close = Decision("close", [], None, BASE + timedelta(hours=2), "Warm.")
+    assert format_notification(close, windows, BASE)[0] == "Close the windows"

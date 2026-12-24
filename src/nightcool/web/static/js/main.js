@@ -41,6 +41,13 @@ function signedOut(notice = null) {
   renderSignIn(root, { session: state.session, notice, onSignedIn: () => boot() });
 }
 
+/** Signing out or deleting the account: start again from the front door,
+ *  not from whichever settings page the last person was on. */
+function leaveAccount() {
+  history.replaceState(null, "", location.pathname + location.search);
+  boot();
+}
+
 async function route() {
   const token = ++routeToken;
   leave();
@@ -54,7 +61,7 @@ async function route() {
     if (parts[0] === "welcome" || inSetup) {
       result = await renderOnboarding(root);
     } else if (parts[0] === "settings") {
-      result = await renderSettings(root, parts[1], { onSignedOut: () => boot() });
+      result = await renderSettings(root, parts[1], { onSignedOut: leaveAccount });
     } else if (parts[0] === "history") {
       result = await renderHistory(root);
     } else {
@@ -105,8 +112,9 @@ async function boot() {
     return;
   }
   if (linkNotice) toast(linkNotice.text, "error", 6000);
-  if (isHosted()) {
-    await finishPendingLink();
+  if (isHosted() && (await finishPendingLink())) {
+    // The account now has one more way to sign in; show it.
+    try { state.session = await api.session(); } catch { /* the old copy will do */ }
   }
   await route();
 }

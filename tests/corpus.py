@@ -227,7 +227,9 @@ def run_case(case: dict[str, Any]) -> Any:
         ]
     if kind == "format":
         title, body = format_notification(
-            dec_decision(i["decision"]), [Window.model_validate(w) for w in i["windows"]]
+            dec_decision(i["decision"]),
+            [Window.model_validate(w) for w in i["windows"]],
+            dec_dt(i["now"]) if i.get("now") is not None else None,
         )
         return {"title": title, "body": body}
     raise ValueError(f"unknown case kind {kind!r}")
@@ -346,6 +348,29 @@ def _scenarios() -> list[dict[str, Any]]:
         ("open: already open, inside the hysteresis band",
          _decide_input(SAT_8PM, 71.0, _hours(SAT_8PM, [70.0] * 6),
                        schedule=_home_all_week(68.0), open_windows=["bedroom"])),
+        ("open: already open and below the target, still banking cool",
+         _decide_input(SAT_8PM, 66.0, _hours(SAT_8PM, [58.0] * 6),
+                       schedule=_home_all_week(68.0), floor=60.0, open_windows=["bedroom"])),
+        ("open: only the tiled window, starting in an hour",
+         _decide_input(SAT_8PM, 71.0,
+                       _hours(SAT_8PM, [78.0, 62.0, 62.0, 62.0], rain_chance_pct=80.0),
+                       windows=two, warnings=rain)),
+        ("wait: closed up and already at the target",
+         _decide_input(SAT_8PM, 64.2, _hours(SAT_8PM, [60.0] * 6),
+                       schedule=_home_all_week(68.0), floor=64.0)),
+        ("wait: closed up, exactly at the target",
+         _decide_input(SAT_8PM, 68.0, _hours(SAT_8PM, [60.0] * 6),
+                       schedule=_home_all_week(68.0), floor=60.0)),
+        ("open: closed up, a hair over the target",
+         _decide_input(SAT_8PM, 68.1, _hours(SAT_8PM, [60.0] * 6),
+                       schedule=_home_all_week(68.0), floor=60.0)),
+        ("wait: closed up, barely clear of a floor set above the target",
+         _decide_input(SAT_8PM, 70.5, _hours(SAT_8PM, [60.0] * 6),
+                       schedule=_home_all_week(65.0), floor=70.0)),
+        ("wait: at the target, even though the air outside is smoky later",
+         _decide_input(SAT_8PM, 66.0,
+                       _hours(SAT_8PM, [60.0] * 4, aqi=[40.0, 180.0, 180.0, 180.0]),
+                       schedule=_home_all_week(68.0), gating=Gating(max_aqi=100.0))),
         ("wait: no forecast", _decide_input(SAT_8PM, 71.0, [])),
         ("wait: next window is hours away",
          _decide_input(SAT_8PM, 80.0, _hours(SAT_8PM, [72.0, 72.0, 72.0, 72.0, 62.0, 62.0]))),
@@ -580,14 +605,37 @@ def _random_advance_cases(rng: random.Random, count: int) -> list[dict[str, Any]
     return cases
 
 
-def _format_cases(decide_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Notification text for every decision the decide cases produced."""
+def _format_cases(
+    decide_cases: list[dict[str, Any]], clocked: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Notification text for the decisions the decide cases produced.
+
+    `decide_cases` are formatted without a clock (the title is the bare
+    verb). Every OPEN among `clocked` is formatted again with the time the
+    decision was made, which is what puts "at 21:00" in the title when the
+    opening hour is still ahead.
+    """
     cases = []
     for case in decide_cases:
         cases.append({
             "name": f"format: {case['name']}",
             "kind": "format",
-            "input": {"decision": run_case(case), "windows": case["input"]["windows"]},
+            "input": {
+                "decision": run_case(case), "windows": case["input"]["windows"], "now": None,
+            },
+        })
+    for case in clocked:
+        decision = run_case(case)
+        if decision["action"] != "open":
+            continue
+        cases.append({
+            "name": f"format with the clock: {case['name']}",
+            "kind": "format",
+            "input": {
+                "decision": decision,
+                "windows": case["input"]["windows"],
+                "now": case["input"]["now"],
+            },
         })
     return cases
 
@@ -599,7 +647,7 @@ def build_corpus() -> list[dict[str, Any]]:
         decide_cases
         + _random_timeline_cases(rng, 30)
         + _random_advance_cases(rng, 120)
-        + _format_cases(decide_cases[::3])
+        + _format_cases(decide_cases[::3], decide_cases)
     )
     for case in cases:
         case["expected"] = run_case(case)

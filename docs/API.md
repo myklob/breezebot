@@ -84,8 +84,15 @@ service can't be reached; `problems` says why and `decision` is a
 
 Decision causes — `open`: `cooling`. `close`: `comfort_floor`, `air_quality`,
 `humidity`, `wind`, `too_cold`, `warmup`, `rain`, `gusts`. `wait_until`:
-`no_forecast`, `not_yet` (has `open_at`), `no_windows`, `windows_blocked`,
-`not_useful`, `no_opportunity`.
+`no_forecast`, `not_yet` (has `open_at`), `at_target` (windows shut and the
+house already as cool as wanted), `no_windows`, `windows_blocked`,
+`not_useful`, `no_opportunity`. Treat the list as open: show `reason` for a
+cause you don't recognise.
+
+An `open` can arrive up to two hours before `open_at` (so it lands before
+bedtime, not in quiet hours). `title` is always the bare verb ("Open the
+windows"); compare `open_at` with `now` to say "at 10 PM". Notifications do
+this themselves: their title reads "Open the windows at 22:00".
 
 A `close` with a non-empty `windows` list means "close just these".
 
@@ -207,7 +214,10 @@ hosted backend always returns `{"model": null, "reason": "hosted"}`.
 | `POST /api/push/unsubscribe` | `{"endpoint": "…"}` | `{"ok": true, "removed": true}` |
 | `POST /api/notifications/test` | — | `{"ok": true, "services": […]}`, or `502` with the channel's error |
 
-Push payloads are JSON: `{"title": "…", "body": "…"}`.
+Push payloads are JSON: `{"title": "…", "body": "…"}`, optionally with
+`"tag"` (messages with the same tag replace each other; default
+`"breezebot"`) and `"url"` (the page to open when the notification is
+tapped; default the app's start page).
 
 ## Hosted only: accounts
 
@@ -244,7 +254,15 @@ needs no prompt: clicking it proves you own the address, so it signs you
 into the existing account.
 
 Magic-link tokens are single-use and expire after 24 hours. Only a hash
-of each token (and of each session id) is stored.
+of each token (and of each session id) is stored. The emailed link is the
+app's own address with the token in the query string,
+`https://<app>/?magic_token=<token>`; the app takes the token out of the
+address bar and posts it to `/auth/magic-link/verify`.
+
+For local development only, a Worker started with `DEV_MAGIC_LINKS="true"`
+also returns the link in the send response (`{"ok": true, "dev_link":
+"…"}`) so no mail has to be sent. Never set it on a deployed Worker: it
+would let anyone sign in as any address.
 
 ## Self-hosted only: endpoints from the first app
 
