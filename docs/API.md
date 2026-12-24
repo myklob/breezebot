@@ -133,8 +133,9 @@ A `close` with a non-empty `windows` list means "close just these".
 `location` is `null` before setup. Secrets (API keys, tokens, passwords)
 are write-only: the document only says whether they are set.
 
-The hosted backend's `notifications.available` is `["web_push", "ntfy",
-"email"]`; its `email` object is just `{"to_addr": "<account email>"}`, and
+The hosted backend's `notifications.available` holds `web_push`, `ntfy`
+and `email`, less any the deployment hasn't been set up to deliver; its
+`email` object is just `{"to_addr": "<account email>"}`, and
 `indoor.source` is always `manual`.
 
 ### `PUT /api/preferences`

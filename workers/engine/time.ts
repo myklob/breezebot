@@ -111,18 +111,35 @@ export function toIso(t: LocalTime): string {
   return `${shifted}${sign}${hh}:${mm}`;
 }
 
+// Building a formatter costs far more than using one, and a poll converts
+// every forecast hour, so each zone's formatter is kept. The cap is only
+// there so that odd spellings of zone names can't grow this without end.
+const MAX_FORMATTERS = 100;
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/** Throws RangeError if `timeZone` isn't a zone this runtime knows. */
+function formatterFor(timeZone: string): Intl.DateTimeFormat {
+  let formatter = formatters.get(timeZone);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    if (formatters.size >= MAX_FORMATTERS) formatters.clear();
+    formatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
 /** The UTC offset, in minutes, that `timeZone` has at `epoch`. */
 export function offsetIn(epoch: number, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).formatToParts(new Date(epoch * 1000));
+  const parts = formatterFor(timeZone).formatToParts(new Date(epoch * 1000));
   const get = (type: string): number => Number(parts.find((p) => p.type === type)?.value);
   const asUtc = Date.UTC(
     get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"),
@@ -137,7 +154,7 @@ export function localTimeIn(epoch: number, timeZone: string): LocalTime {
 
 export function isValidTimeZone(timeZone: string): boolean {
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone });
+    formatterFor(timeZone);
     return true;
   } catch {
     return false;

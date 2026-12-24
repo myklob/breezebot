@@ -1,0 +1,41 @@
+// The BreezeBot cron Worker. It shares the database, the cache and the
+// notification settings with the API Worker: give both the same values.
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "breezebot-cron",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "observability": { "enabled": true },
+
+  // Nothing calls this Worker over HTTP, so it gets no address.
+  "workers_dev": false,
+  "preview_urls": false,
+
+  "triggers": { "crons": ["*/15 * * * *"] },
+
+  // The same database and namespace ids as api/wrangler.jsonc.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "breezebot",
+      "database_id": "REPLACE_ME",
+      "migrations_dir": "../migrations"
+    }
+  ],
+  "kv_namespaces": [{ "binding": "CACHE", "id": "REPLACE_ME" }],
+
+  // Secrets this Worker needs, set with `wrangler secret put … --config
+  // cron/wrangler.jsonc`: VAPID_PRIVATE_KEY, RESEND_API_KEY, and
+  // AIRNOW_API_KEY / PURPLEAIR_API_KEY if you use them.
+  "vars": {
+    "EMAIL_FROM": "",
+    "NWS_USER_AGENT": "BreezeBot (https://github.com/myklob/breezebot)",
+    "VAPID_PUBLIC_KEY": "",
+    "VAPID_SUBJECT": "",
+    // Households polled per run, and the outbound requests one run may
+    // make. The defaults suit the free plan's request limits; "How many
+    // households it can serve" in docs/DEPLOY.md says when to change them.
+    "CRON_BATCH_SIZE": "10",
+    "CRON_MAX_SUBREQUESTS": "45"
+  }
+}

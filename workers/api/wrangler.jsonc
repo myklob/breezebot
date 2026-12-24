@@ -1,0 +1,72 @@
+// The BreezeBot API Worker. docs/DEPLOY.md walks through every value here.
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "breezebot-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-01",
+  "observability": { "enabled": true },
+
+  // Users, sessions, settings, history. Replace the id with the one
+  // `wrangler d1 create breezebot` prints.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "breezebot",
+      "database_id": "REPLACE_ME",
+      "migrations_dir": "../migrations"
+    }
+  ],
+
+  // Weather and air-quality cache. Replace the id with the one
+  // `wrangler kv namespace create breezebot-cache` prints.
+  "kv_namespaces": [{ "binding": "CACHE", "id": "REPLACE_ME" }],
+
+  // The web app, built by `node scripts/build-web.mjs` at the repo root.
+  // The paths listed go to the Worker; everything else is a static file.
+  // Hosting the app somewhere else (Cloudflare Pages)? Delete this block.
+  "assets": {
+    "directory": "../../dist/web",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/auth/*",
+      "/healthz",
+      "/session",
+      "/status",
+      "/preferences",
+      "/presets",
+      "/location/*",
+      "/indoor-temp",
+      "/history",
+      "/savings",
+      "/push/*",
+      "/notifications/*",
+      "/account"
+    ]
+  },
+
+  // Settings that aren't secret. Secrets (RESEND_API_KEY, VAPID_PRIVATE_KEY,
+  // AIRNOW_API_KEY, PURPLEAIR_API_KEY) are set with `wrangler secret put`.
+  "vars": {
+    // Where the web app lives; sign-in links point here. Leave empty when
+    // this Worker serves the app itself.
+    "APP_URL": "",
+    // Other origins allowed to call the API from a browser, comma-separated.
+    // Only needed when the app is hosted separately.
+    "ALLOWED_ORIGINS": "",
+    // "Lax" when the app and API share a site; "None" when they don't.
+    "COOKIE_SAMESITE": "Lax",
+    // Leave a sign-in method's id empty to switch that method off.
+    "GOOGLE_CLIENT_ID": "",
+    "APPLE_CLIENT_ID": "",
+    // Sender for sign-in links and email alerts, on a domain verified with
+    // Resend. For example: "BreezeBot <hello@example.com>".
+    "EMAIL_FROM": "",
+    // The National Weather Service asks every client to identify itself.
+    "NWS_USER_AGENT": "BreezeBot (https://github.com/myklob/breezebot)",
+    // From `nightcool web-push-keys`. The private half is a secret.
+    "VAPID_PUBLIC_KEY": "",
+    // "mailto:you@example.com" or an https URL: who a push service can contact.
+    "VAPID_SUBJECT": ""
+  }
+}
