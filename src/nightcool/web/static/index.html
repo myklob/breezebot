@@ -1,81 +1,33 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0b3a55">
-  <title>NightCool</title>
-  <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" href="/static/icon-192.png" type="image/png">
-  <link rel="apple-touch-icon" href="/static/icon-192.png">
-  <link rel="stylesheet" href="/static/style.css">
+  <title>BreezeBot</title>
+  <meta name="description" content="Tells you when to open the windows to cool the house for free, and when to close them again.">
+  <meta name="theme-color" content="#0a1628">
+  <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="BreezeBot">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/theme.css">
+  <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-  <header>
-    <h1>NightCool</h1>
-    <span id="indoor-readout" class="readout">--°F</span>
-  </header>
-
-  <main>
-    <section id="card-action" class="card">
-      <div class="action-title" id="action-title">Loading…</div>
-      <div class="action-body" id="action-body"></div>
-      <div class="action-windows" id="action-windows"></div>
-      <div class="action-times" id="action-times"></div>
-      <ul class="warnings" id="action-warnings"></ul>
-    </section>
-
-    <section class="card">
-      <h2>Indoor temperature</h2>
-      <form id="indoor-form">
-        <input id="indoor-input" type="number" step="0.1" min="40" max="120" required>
-        <button type="submit">Set</button>
-      </form>
-      <p class="source-note" id="source-note"></p>
-    </section>
-
-    <section class="card">
-      <h2>Address</h2>
-      <form id="address-form">
-        <input id="address-input" type="text" placeholder="1234 Main St, Denver CO" required>
-        <button type="submit">Save</button>
-      </form>
-      <p class="hint" id="address-note">Used to look up your local NWS forecast.</p>
-    </section>
-
-    <section class="card">
-      <h2>Weekly schedule</h2>
-      <p class="hint">Target temperature and typical departure time per day. Mark a day "home all day" to skip the leave-time logic.</p>
-      <table id="schedule-table">
-        <thead><tr><th>Day</th><th>Target °F</th><th>Leave at</th><th>Home</th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </section>
-
-    <section class="card">
-      <h2>Notifications</h2>
-      <button id="enable-push">Enable push notifications</button>
-      <p class="hint" id="push-status">Not subscribed</p>
-    </section>
-
-    <section class="card">
-      <h2>Next 6 hours</h2>
-      <table id="forecast-table">
-        <thead><tr><th>Time</th><th>°F</th><th>Wind</th><th>Rain</th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </section>
-
-    <section class="card">
-      <h2>Savings</h2>
-      <p id="savings-readout" class="readout">Collecting data…</p>
-    </section>
-  </main>
-
-  <footer>
-    <span id="status-line">—</span>
-  </footer>
-
-  <script src="/static/app.js" type="module"></script>
+  <div id="app">
+    <div class="loading"><div class="spinner"></div></div>
+  </div>
+  <noscript>
+    <p style="padding: 24px; text-align: center;">BreezeBot needs JavaScript to run.</p>
+  </noscript>
+  <!-- config.js says which backend to talk to; see docs/API.md. -->
+  <script src="config.js"></script>
+  <script type="module" src="js/main.js"></script>
 </body>
 </html>
