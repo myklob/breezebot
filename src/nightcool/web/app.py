@@ -479,8 +479,13 @@ def create_app(
         if config_sections:
             save(lambda cfg: apply_preferences(cfg, body))
         if body.location is not None:
-            # A new place: forget what was cached for the old one.
-            update_state(rt.state_path, lambda st: st.pop("location_cache", None))
+            # A new place: forget what was cached for the old one — its
+            # coordinates, and the gridpoint whose time zone is shown above.
+            def forget(st: dict[str, Any]) -> None:
+                st.pop("location_cache", None)
+                st.pop("nws_cache", None)
+
+            update_state(rt.state_path, forget)
         if body.onboarded is not None:
             update_state(rt.state_path, lambda st: st.__setitem__("onboarded", body.onboarded))
         return preferences_json(rt)

@@ -19,7 +19,7 @@ class NtfyNotifier(Notifier):
         r = httpx.post(
             f"{self.server}/{self.topic}",
             content=body.encode("utf-8"),
-            # HTTP headers are latin-1; ntfy accepts RFC 2047 for anything else.
+            # httpx only sends ASCII header values; ntfy accepts RFC 2047 for anything else.
             headers={"Title": _header_safe(title), "Tags": "house"},
             timeout=HTTP_TIMEOUT_S,
         )
@@ -28,7 +28,7 @@ class NtfyNotifier(Notifier):
 
 def _header_safe(text: str) -> str:
     try:
-        text.encode("latin-1")
+        text.encode("ascii")
         return text
     except UnicodeEncodeError:
         import base64

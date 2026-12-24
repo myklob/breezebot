@@ -87,6 +87,21 @@ def _runtime(config: Optional[Path], state: Optional[Path]) -> Runtime:
     return Runtime(_store(config), _state_path(state))
 
 
+def _app_runtime(config: Optional[Path], state: Optional[Path]) -> Runtime:
+    """The runtime for `run` and `serve`, which are how people start the app.
+
+    There, a missing config is a first run rather than a mistake: write the
+    starter file and let the browser ask for the address and the rest.
+    """
+    path = _config_path(config)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(render_starter_config(DEFAULT_PRESET), encoding="utf-8")
+        typer.echo(f"No config yet, so a starter one was written to {path}.")
+        typer.echo("Finish setting up in the browser.")
+    return _runtime(config, state)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"BreezeBot (nightcool) {__version__}")
@@ -246,7 +261,7 @@ def check(
     snap = rt.snapshot()
     cfg = rt.cfg
     decision = snap.decision
-    title, body = format_notification(decision, cfg.windows)
+    title, body = format_notification(decision, cfg.windows, snap.now)
     today = cfg.schedule.for_weekday(snap.now.weekday())
     typer.echo(f"Indoor: {snap.indoor_f:.1f}°F (source: {snap.indoor_source})")
     if snap.forecast:
@@ -394,7 +409,7 @@ def serve(
 ) -> None:
     """Run only the web app + API. Pair with `daemon`, or use `run` for both."""
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
-    rt = _runtime(config, state)
+    rt = _app_runtime(config, state)
     from .web import run_server
 
     if open_browser:
@@ -413,7 +428,7 @@ def run(
 ) -> None:
     """Run everything in one process: the polling loop and the web app."""
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
-    rt = _runtime(config, state)
+    rt = _app_runtime(config, state)
     from .web import run_server
 
     scheduler = start_background_daemon(rt)

@@ -290,7 +290,11 @@ class AppConfig(BaseModel):
 def load_config(path: Path) -> AppConfig:
     """Load and validate config.yaml from disk."""
     with Path(path).open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
+        try:
+            raw = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            # One line: this is shown as a CLI error and in the app's problem list.
+            raise ValueError(f"{path} is not valid YAML: {' '.join(str(e).split())}") from e
     if not isinstance(raw, dict):
         raise ValueError(f"{path} is empty or is not a YAML mapping")
     return AppConfig.model_validate(raw)

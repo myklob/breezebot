@@ -216,3 +216,21 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# BreezeBot: the files a running copy keeps next to itself. They hold your
+# address and may hold notification keys, so they never belong in git.
+# (config.example.yaml is the annotated example.)
+/config.yaml
+/state.json
+/state.json.*
+/data_log.sqlite*
+/*.tmp
+
+# The hosted backend's shared code lives in workers/lib; the Python
+# template's `lib/` rule above would hide it.
+!/workers/lib/
+
+# Node
+node_modules/
+.wrangler/
+.dev.vars

@@ -127,20 +127,22 @@ class NestSource(IndoorTempSource):
 
     def current_temperature(self) -> float:
         self._ensure_complete()
-        token = self._access_token or self._refresh_access_token()
         url = (
             f"{SDM_BASE}/enterprises/{self.cfg.project_id}"
             f"/devices/{self.cfg.device_id}"
         )
         client = self._client or httpx.Client(timeout=HTTP_TIMEOUT_S)
         try:
+            # Inside the try: a failed token refresh must also fall back.
+            token = self._access_token or self._refresh_access_token()
             r = client.get(url, headers={"Authorization": f"Bearer {token}"})
             if r.status_code == 401:
                 token = self._refresh_access_token()
                 r = client.get(url, headers={"Authorization": f"Bearer {token}"})
             r.raise_for_status()
             data: dict[str, Any] = r.json()
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, KeyError, ValueError) as e:
+            # KeyError / ValueError: an answer with no token in it, or not JSON.
             raise SourceUnavailable(f"nest API error: {e}") from e
         finally:
             if self._client is None:

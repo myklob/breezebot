@@ -69,6 +69,17 @@ AQI_CATEGORIES: tuple[tuple[float, str], ...] = (
 )
 
 
+class _HideKeyedUrls(logging.Filter):
+    """httpx logs every request's full URL at INFO, and AirNow's URL carries
+    the API key. Keep those lines out of the daemon's log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "API_KEY=" not in record.getMessage()
+
+
+logging.getLogger("httpx").addFilter(_HideKeyedUrls())
+
+
 class AqiUnavailable(RuntimeError):
     """No air-quality reading could be obtained."""
 

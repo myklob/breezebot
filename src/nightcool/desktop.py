@@ -57,6 +57,19 @@ def _configure_logging(home: Path) -> None:
     )
 
 
+def _ensure_streams() -> None:
+    """Give a windowed app somewhere for stdout and stderr to go.
+
+    Started without a console (pythonw on Windows, a windowed frozen app),
+    `sys.stdout` and `sys.stderr` are None. The web server's log setup calls
+    `.isatty()` on them, and `print` writes to them, so both would crash
+    the app before it showed anything.
+    """
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+
+
 def already_running(url: str) -> bool:
     """True if a BreezeBot server is already answering at `url`."""
     import httpx
@@ -64,11 +77,13 @@ def already_running(url: str) -> bool:
     try:
         r = httpx.get(f"{url}/healthz", timeout=1.5)
         return r.status_code == 200 and bool(r.json().get("ok"))
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, AttributeError):
+        # AttributeError: some other program answered with JSON that isn't an object.
         return False
 
 
 def main() -> int:
+    _ensure_streams()
     home = user_data_dir()
     config_path, state_path = ensure_home(home)
     _configure_logging(home)
