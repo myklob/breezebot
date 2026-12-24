@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stop the service before its files go away. On an upgrade it keeps running
+# and postinst restarts it once the new files are in place.
+set -e
+
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop breezebot.service >/dev/null || true
+fi
+
+exit 0

@@ -1,0 +1,32 @@
+# Briefcase configuration for the macOS app (BreezeBot.app, shipped as a .dmg).
+# Build it on a Mac with ./build-app.sh.
+#
+# This is not the project's pyproject.toml. The app Briefcase builds is a thin
+# wrapper: `requires` makes pip install the real package from the repository
+# root, and `sources` adds the few lines in breezebot/ that start it.
+#
+# There is deliberately no `version` here. build-app.sh passes the one from
+# src/nightcool/__init__.py, and Briefcase refuses to run without it.
+
+[tool.briefcase]
+project_name = "BreezeBot"
+bundle = "io.github.myklob"
+url = "https://github.com/myklob/breezebot"
+license = "MIT"
+license-files = ["../../LICENSE"]
+
+[tool.briefcase.app.breezebot]
+formal_name = "BreezeBot"
+description = "Tells you when to open the windows for free overnight cooling"
+sources = ["breezebot"]
+requires = ["../.."]
+# build-app.sh generates build/icon/breezebot.icns from the web app's icon.
+icon = "build/icon/breezebot"
+
+[tool.briefcase.app.breezebot.macOS]
+# One architecture, the build machine's. A universal app needs every compiled
+# dependency published for both Intel and Apple Silicon.
+universal_build = false
+# There is no window: the UI is a browser tab. Without this the Dock icon
+# would bounce and then show the app as not responding.
+info.LSUIElement = true

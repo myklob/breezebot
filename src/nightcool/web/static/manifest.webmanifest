@@ -1,14 +1,18 @@
 {
-  "name": "NightCool",
-  "short_name": "NightCool",
-  "description": "Free overnight cooling assistant.",
-  "start_url": "/",
-  "scope": "/",
+  "name": "BreezeBot",
+  "short_name": "BreezeBot",
+  "description": "Tells you when to open the windows to cool the house for free, and when to close them again.",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
-  "background_color": "#0b3a55",
-  "theme_color": "#0b3a55",
+  "orientation": "portrait-primary",
+  "background_color": "#0a1628",
+  "theme_color": "#0a1628",
+  "categories": ["weather", "utilities", "lifestyle"],
   "icons": [
-    { "src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-    { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

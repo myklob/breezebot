@@ -1,0 +1,17 @@
+Package: breezebot
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: BreezeBot project
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6 (>= @LIBC_VERSION@), adduser
+Section: utils
+Priority: optional
+Homepage: https://github.com/myklob/breezebot
+Description: when to open the windows for free night cooling
+ BreezeBot watches the forecast and tells you when to open the windows to
+ cool the house overnight for free, and when to close them again.
+ .
+ This package installs the self-contained desktop build in /opt/breezebot,
+ the nightcool and breezebot commands, and a systemd service that runs the
+ polling loop and the web app (http://127.0.0.1:8765) as the unprivileged
+ user breezebot. Settings and history are kept in /var/lib/breezebot.

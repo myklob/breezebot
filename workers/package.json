@@ -1,0 +1,26 @@
+{
+  "name": "breezebot-workers",
+  "private": true,
+  "type": "module",
+  "description": "BreezeBot hosted backend: Cloudflare Workers (API + cron) and the TypeScript port of the decision engine.",
+  "scripts": {
+    "test": "vitest run",
+    "test:engine": "vitest run --project engine",
+    "typecheck": "tsc --noEmit",
+    "dev": "wrangler dev --config api/wrangler.jsonc",
+    "deploy:api": "wrangler deploy --config api/wrangler.jsonc",
+    "deploy:cron": "wrangler deploy --config cron/wrangler.jsonc",
+    "migrate:local": "wrangler d1 migrations apply breezebot --local --config api/wrangler.jsonc",
+    "migrate:remote": "wrangler d1 migrations apply breezebot --remote --config api/wrangler.jsonc"
+  },
+  "dependencies": {
+    "jose": "^6.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "typescript": "^5.6.0",
+    "vitest": "^5.1.0",
+    "wrangler": "^4.175.0"
+  }
+}

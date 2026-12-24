@@ -1,50 +1,82 @@
-"""FastAPI app exposing the engine to the PWA.
+"""FastAPI app: the self-hosted BreezeBot backend.
 
-  GET  /api/state         current rec + indoor temp + today's target + forecast head
-  GET  /api/forecast      full hourly forecast
-  GET  /api/schedule      full 7-day schedule
-  POST /api/schedule/{day}  update one day's target/leave_at/home_all_day
-  POST /api/indoor-temp   user updates indoor temp (manual source)
-  POST /api/geocode       resolve an address to coordinates and persist
-  GET  /api/vapid-public  VAPID public key (for the PWA's subscribe step)
-  POST /api/subscribe     register a browser push subscription
-  POST /api/unsubscribe   remove one
-  GET  /api/savings       model + savings estimate (or `{model: null}`)
-  GET  /                  the PWA itself
-  GET  /static/*          PWA assets
+It serves the web app and implements the same REST contract as the hosted
+backend in `workers/` (see docs/API.md), so one frontend runs against
+either:
+
+  GET  /api/session                who am I, and has setup been done
+  GET  /api/status                 current decision + everything behind it
+  GET  /api/preferences            the editable settings document
+  PUT  /api/preferences            partial update of that document
+  GET  /api/presets                comfort presets
+  GET  /api/history?days=30        decision history
+  POST /api/location/lookup        address -> coordinates (nothing saved)
+  POST /api/indoor-temp            set the manual indoor temperature
+  GET  /api/push/public-key        VAPID key for the browser's subscribe step
+  POST /api/push/subscribe         register a browser push subscription
+  POST /api/push/unsubscribe       remove one
+  POST /api/notifications/test     send a test notification
+  GET  /api/savings                thermal model + savings estimate
+
+The endpoints the first version of the app used (/api/state, /api/forecast,
+/api/schedule, /api/geocode, /api/vapid-public, /api/subscribe,
+/api/unsubscribe) are still here and behave as before.
+
+There are no accounts: whoever can reach the port can use the app. It
+binds to loopback unless `web.host` says otherwise.
 """
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
-import yaml
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from ..config import WEEKDAY_KEYS, AppConfig, DaySchedule
-from ..daemon import format_notification, read_indoor_temp, resolve_coordinates
-from ..engine import decide_actions, summarize_missed_opportunity
-from ..geocode import GeocodeError, geocode as do_geocode
+from .. import __version__, history
+from ..config import (
+    WEEKDAY_KEYS,
+    AppConfig,
+    ComfortFloor,
+    ConfigStore,
+    DailySchedule,
+    DaySchedule,
+    EmailConfig,
+    GatingConfig,
+    Location,
+    NotificationConfig,
+    Prefs,
+    WarningPrefs,
+    WebPushConfig,
+    Window,
+)
+from ..engine import Decision, HourlyForecast, format_notification, project_timeline
+from ..notifiers import generate_vapid_keys, make_notifier
+from ..presets import PRESETS, apply_preset, matching_preset
+from ..providers.aqi import AqiProvider, aqi_category
+from ..providers.geocode import GeocodeError, geocode as do_geocode
+from ..providers.weather import NWSProvider, WeatherError, WeatherProvider
+from ..runtime import _AUTO, Runtime, SetupRequired, Snapshot
 from ..state import (
     add_subscription,
     list_subscriptions,
-    read_state,
     remove_subscription,
     set_indoor_temp,
-    write_state,
+    update_state,
 )
-from ..thermal import connect, estimate_savings, fit_model, load_observations
-from ..weather import NWSProvider, WeatherProvider
+from ..thermal import Observation, connect, estimate_savings, fit_model, load_observations
 
 
 logger = logging.getLogger("nightcool.web")
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Hours of AC runtime one night of open windows is assumed to replace.
+AC_HOURS_AVOIDED_PER_NIGHT = 6.0
 
 
 class IndoorTempIn(BaseModel):
@@ -71,50 +103,558 @@ class UnsubscribeIn(BaseModel):
     endpoint: str
 
 
+class PreferencesIn(BaseModel):
+    """A partial settings document: only the sections present are changed,
+    and within a section only the keys present."""
+
+    location: dict[str, Any] | None = None
+    preset: str | None = None
+    schedule: dict[str, dict[str, Any]] | None = None
+    comfort_floor: dict[str, Any] | None = None
+    prefs: dict[str, Any] | None = None
+    warnings: dict[str, Any] | None = None
+    gating: dict[str, Any] | None = None
+    windows: list[dict[str, Any]] | None = None
+    notifications: dict[str, Any] | None = None
+    onboarded: bool | None = None
+
+
+# ---- serialization helpers ---------------------------------------------------
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _hhmm(value: time | None) -> str | None:
+    return value.strftime("%H:%M") if value else None
+
+
+def _hour_json(h: HourlyForecast) -> dict[str, Any]:
+    return {
+        "ts": h.timestamp.isoformat(),
+        "temp_f": h.temperature_f,
+        "dew_point_f": h.dew_point_f,
+        "wind_mph": h.wind_speed_mph,
+        "gust_mph": h.wind_gust_mph,
+        "wind_dir_deg": h.wind_direction_deg,
+        "rain_pct": h.rain_chance_pct,
+        "aqi": h.aqi,
+    }
+
+
+def _decision_json(decision: Decision, cfg: AppConfig) -> dict[str, Any]:
+    title, body = format_notification(decision, cfg.windows)
+    names = {w.id: w.name for w in cfg.windows}
+    return {
+        "action": decision.action,
+        "cause": decision.cause,
+        "title": title,
+        "reason": decision.reason,
+        "body": body,
+        "windows": [{"id": w, "name": names.get(w, w)} for w in decision.eligible_windows],
+        "open_at": _iso(decision.open_at),
+        "close_at": _iso(decision.close_at),
+        "warnings": list(decision.warnings),
+        "expected_indoor_f": decision.expected_indoor_f,
+    }
+
+
+def _schedule_json(schedule: DailySchedule) -> dict[str, Any]:
+    return {
+        key: {
+            "target_f": getattr(schedule, key).target_f,
+            "leave_at": _hhmm(getattr(schedule, key).leave_at),
+            "home_all_day": getattr(schedule, key).home_all_day,
+        }
+        for key in WEEKDAY_KEYS
+    }
+
+
+def _notifications_json(cfg: AppConfig, state: dict[str, Any]) -> dict[str, Any]:
+    n = cfg.notifications
+    return {
+        "services": list(n.services),
+        "available": ["web_push", "ntfy", "pushover", "email", "console"],
+        "ntfy_topic": n.ntfy_topic,
+        "ntfy_server": n.ntfy_server,
+        # Secrets are write-only: say whether they're set, never what they are.
+        "pushover_configured": bool(n.pushover_user_key and n.pushover_app_token),
+        "email": {
+            "to_addr": n.email.to_addr if n.email else None,
+            "from_addr": n.email.from_addr if n.email else None,
+            "smtp_host": n.email.smtp_host if n.email else None,
+            "smtp_port": n.email.smtp_port if n.email else 587,
+            "username": n.email.username if n.email else None,
+            "starttls": n.email.starttls if n.email else True,
+            "password_set": bool(n.email and n.email.password),
+        },
+        "web_push": {
+            "public_key": n.web_push.vapid_public_key if n.web_push else None,
+            "subscriptions": len(list_subscriptions(state)),
+        },
+    }
+
+
+def preferences_json(rt: Runtime) -> dict[str, Any]:
+    """The settings document, as the app sees it."""
+    cfg = rt.cfg
+    state = rt.state()
+    loc = cfg.location
+    cached_tz = ((state.get("nws_cache") or {}).get("metadata") or {}).get("timezone")
+    return {
+        "location": None if loc is None else {
+            "address": loc.address,
+            "latitude": loc.latitude,
+            "longitude": loc.longitude,
+            "timezone": loc.timezone or cached_tz,
+        },
+        "preset": cfg.preset or matching_preset(cfg.schedule, cfg.comfort_floor, cfg.prefs),
+        "schedule": _schedule_json(cfg.schedule),
+        "comfort_floor": {"min_indoor_f": cfg.comfort_floor.min_indoor_f},
+        "prefs": {
+            "hysteresis_f": cfg.prefs.hysteresis_f,
+            "min_tolerable_outdoor_f": cfg.prefs.min_tolerable_outdoor_f,
+            "quiet_hours_start": _hhmm(cfg.prefs.quiet_hours_start),
+            "quiet_hours_end": _hhmm(cfg.prefs.quiet_hours_end),
+        },
+        "warnings": {
+            "warn_on_rain": cfg.warnings.warn_on_rain,
+            "max_rain_chance_pct": cfg.warnings.max_rain_chance_pct,
+            "warn_on_gusts": cfg.warnings.warn_on_gusts,
+            "max_gust_mph": cfg.warnings.max_gust_mph,
+            "bad_wind_sector_deg": (
+                list(cfg.warnings.bad_wind_sector_deg)
+                if cfg.warnings.bad_wind_sector_deg is not None else None
+            ),
+        },
+        "gating": {
+            "max_dew_point_f": cfg.gating.max_dew_point_f,
+            "max_aqi": cfg.gating.max_aqi,
+            "aqi_provider": cfg.gating.aqi_provider,
+            "airnow_key_set": bool(cfg.gating.airnow_api_key),
+            "purpleair_key_set": bool(cfg.gating.purpleair_api_key),
+        },
+        "windows": [w.model_dump(mode="json") for w in cfg.windows],
+        "indoor": {
+            "source": cfg.indoor_temp.source.value,
+            "temperature_f": state.get("indoor_temp_f"),
+            "updated_at": state.get("indoor_temp_time"),
+            "default_f": cfg.indoor_temp.manual_default_f,
+        },
+        "notifications": _notifications_json(cfg, state),
+        "onboarded": bool(state.get("onboarded")) or loc is not None,
+        "can_save": rt.store.can_persist,
+    }
+
+
+def _merged(model: BaseModel, patch: dict[str, Any], cls: type[BaseModel]) -> Any:
+    """`model` with `patch` laid over it, re-validated."""
+    return cls.model_validate({**model.model_dump(), **patch})
+
+
+def apply_preferences(cfg: AppConfig, body: PreferencesIn) -> None:
+    """Apply a partial settings document to `cfg` in place.
+
+    Raises ValueError / ValidationError on anything that doesn't validate.
+    """
+    if body.location is not None:
+        patch = body.location
+        moved = any(k in patch for k in ("address", "latitude", "longitude"))
+        # A new place replaces the old one outright, so stale coordinates or
+        # a stale time zone can't outlive the address they belonged to.
+        base = {} if moved or cfg.location is None else cfg.location.model_dump()
+        cfg.location = Location.model_validate({**base, **patch})
+    if body.preset is not None:
+        if body.preset not in PRESETS:
+            raise ValueError(f"unknown preset {body.preset!r}")
+        cfg.schedule, cfg.comfort_floor, cfg.prefs = apply_preset(
+            body.preset, cfg.schedule, cfg.comfort_floor, cfg.prefs
+        )
+        cfg.preset = body.preset
+    if body.schedule is not None:
+        for day, patch in body.schedule.items():
+            if day not in WEEKDAY_KEYS:
+                raise ValueError(f"unknown day {day!r}")
+            new_day = _merged(getattr(cfg.schedule, day), patch, DaySchedule)
+            if new_day.home_all_day:
+                new_day = new_day.model_copy(update={"leave_at": None})
+            setattr(cfg.schedule, day, new_day)
+    if body.comfort_floor is not None:
+        cfg.comfort_floor = _merged(cfg.comfort_floor, body.comfort_floor, ComfortFloor)
+    if body.prefs is not None:
+        cfg.prefs = _merged(cfg.prefs, body.prefs, Prefs)
+    if body.warnings is not None:
+        cfg.warnings = _merged(cfg.warnings, body.warnings, WarningPrefs)
+    if body.gating is not None:
+        patch = {k: v for k, v in body.gating.items() if not k.endswith("_key_set")}
+        cfg.gating = _merged(cfg.gating, patch, GatingConfig)
+    if body.windows is not None:
+        cfg.windows = [Window.model_validate(w) for w in body.windows]
+    if body.notifications is not None:
+        _apply_notifications(cfg, body.notifications)
+    # Hand-tuned numbers no longer match the preset they started from.
+    if body.preset is None and any(
+        section is not None for section in (body.schedule, body.comfort_floor, body.prefs)
+    ):
+        cfg.preset = matching_preset(cfg.schedule, cfg.comfort_floor, cfg.prefs)
+
+
+def _apply_notifications(cfg: AppConfig, patch: dict[str, Any]) -> None:
+    current = cfg.notifications.model_dump()
+    simple = {
+        k: patch[k]
+        for k in ("services", "ntfy_topic", "ntfy_server", "pushover_user_key", "pushover_app_token")
+        if k in patch
+    }
+    merged = {**current, **simple}
+    if isinstance(patch.get("email"), dict):
+        email_patch = {
+            k: v for k, v in patch["email"].items()
+            if k in EmailConfig.model_fields and not (k == "password" and v in (None, ""))
+        }
+        merged["email"] = {**(current.get("email") or {}), **email_patch}
+    notifications = NotificationConfig.model_validate(merged)
+    if "web_push" in notifications.services:
+        wp = notifications.web_push or WebPushConfig()
+        if not (wp.vapid_public_key and wp.vapid_private_key):
+            public, private = generate_vapid_keys()
+            wp = wp.model_copy(update={"vapid_public_key": public, "vapid_private_key": private})
+        notifications = notifications.model_copy(update={"web_push": wp})
+    # Building the notifier checks each chosen channel has what it needs.
+    make_notifier(notifications, state_path=Path("unused"))
+    cfg.notifications = notifications
+
+
+def count_open_events(observations: list[Observation]) -> int:
+    """How many separate times the recommendation turned to OPEN.
+
+    The log has a row per poll, so a night of open windows is dozens of
+    "open" rows; counting rows would overstate the savings by that factor.
+    """
+    events = 0
+    previous: str | None = None
+    for obs in observations:
+        if obs.action == "open" and previous != "open":
+            events += 1
+        previous = obs.action
+    return events
+
+
+# ---- the app -------------------------------------------------------------------
+
+
 def create_app(
-    cfg: AppConfig,
-    state_path: Path,
+    cfg: AppConfig | ConfigStore | Runtime,
+    state_path: Path | None = None,
     *,
     config_path: Path | None = None,
     provider: WeatherProvider | None = None,
+    aqi_provider: AqiProvider | None = _AUTO,
 ) -> FastAPI:
-    app = FastAPI(title="NightCool", version="0.3.0")
+    if isinstance(cfg, Runtime):
+        rt = cfg
+    else:
+        if state_path is None:
+            raise ValueError("state_path is required")
+        store = cfg if isinstance(cfg, ConfigStore) else ConfigStore(cfg, config_path)
+        rt = Runtime(store, state_path, provider=provider, aqi_provider=aqi_provider)
 
-    def get_provider() -> WeatherProvider:
-        if provider is not None:
-            return provider
-        state = read_state(state_path)
-        lat, lon = resolve_coordinates(cfg, state)
-        write_state(state_path, state)
-        return NWSProvider(lat, lon)
+    app = FastAPI(title="BreezeBot", version=__version__)
+    app.state.runtime = rt
 
-    def now_local() -> datetime:
-        return datetime.now(ZoneInfo(cfg.location.timezone))
+    origins = list(rt.cfg.web.cors_origins)
+    if origins:
+        # Only needed when the frontend is hosted somewhere other than here.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "DELETE"],
+            allow_headers=["Content-Type"],
+        )
 
-    def _save_config() -> None:
-        """Persist the current cfg back to config.yaml. Requires config_path."""
-        if config_path is None:
+    def save(mutate: Any) -> None:
+        """Apply a config change and write it to config.yaml."""
+        if not rt.store.can_persist:
             raise HTTPException(409, "Server started without a config path; cannot persist.")
-        data = cfg.model_dump(mode="json", exclude_none=True)
-        config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        try:
+            rt.store.update(mutate)
+        except ValidationError as e:
+            first = e.errors()[0]
+            where = ".".join(str(p) for p in first.get("loc", ()))
+            raise HTTPException(422, f"{where}: {first.get('msg')}" if where else first.get("msg"))
+        except KeyError as e:
+            raise HTTPException(422, str(e.args[0]) if e.args else "unknown key")
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    def snapshot() -> Snapshot:
+        try:
+            return rt.snapshot()
+        except SetupRequired as e:
+            raise HTTPException(409, str(e))
+
+    # ---- shared contract ----
+
+    @app.get("/api/session")
+    def get_session() -> dict[str, Any]:
+        return {
+            "mode": "self_hosted",
+            "authenticated": True,
+            "user": None,
+            "needs_onboarding": not rt.is_set_up,
+            "version": __version__,
+            "auth": {"methods": []},
+        }
+
+    @app.get("/api/status")
+    def get_status() -> dict[str, Any]:
+        cfg = rt.cfg
+        if cfg.location is None:
+            return {"needs_onboarding": True, "version": __version__}
+        snap = rt.snapshot()
+        now = snap.now
+        today = cfg.schedule.for_weekday(now.weekday())
+        current = snap.forecast[0] if snap.forecast else None
+        timeline = project_timeline(
+            cfg.schedule, snap.indoor_f, snap.forecast, cfg.gating,
+            windows=cfg.windows, prefs=cfg.prefs, comfort_floor=cfg.comfort_floor,
+            warnings=cfg.warnings, windows_open_now=snap.window_state.last_action == "open",
+        )
+        outdoor = None
+        if current is not None:
+            outdoor = _hour_json(current)
+            outdoor["aqi_source"] = snap.aqi.source if snap.aqi else None
+            outdoor["aqi_category"] = aqi_category(current.aqi) if current.aqi is not None else None
+        ws = snap.window_state
+        return {
+            "needs_onboarding": False,
+            "version": __version__,
+            "now": now.isoformat(),
+            "timezone": snap.timezone,
+            "indoor": {
+                "temperature_f": snap.indoor_f,
+                "source": snap.indoor_source,
+                "updated_at": snap.indoor_updated_at,
+            },
+            "outdoor": outdoor,
+            "today": {
+                "weekday": WEEKDAY_KEYS[now.weekday()],
+                "target_f": today.target_f,
+                "leave_at": _hhmm(today.leave_at),
+                "home_all_day": today.home_all_day,
+            },
+            "decision": _decision_json(snap.decision, cfg),
+            "windows_state": {
+                "last_action": ws.last_action,
+                "since": _iso(ws.last_action_at),
+                "open_windows": list(ws.open_windows),
+            },
+            "timeline": [
+                {
+                    "ts": p.timestamp.isoformat(),
+                    "outdoor_f": p.outdoor_f,
+                    "indoor_f": round(p.indoor_f, 1),
+                    "windows_open": p.windows_open,
+                }
+                for p in timeline
+            ],
+            "forecast": [_hour_json(h) for h in snap.forecast],
+            "problems": [{"source": p.source, "message": p.message} for p in snap.problems],
+            "location": {
+                "address": cfg.location.address,
+                "latitude": cfg.location.latitude,
+                "longitude": cfg.location.longitude,
+            },
+        }
+
+    @app.get("/api/preferences")
+    def get_preferences() -> dict[str, Any]:
+        return preferences_json(rt)
+
+    @app.put("/api/preferences")
+    def put_preferences(body: PreferencesIn) -> dict[str, Any]:
+        config_sections = body.model_dump(exclude={"onboarded"}, exclude_none=True)
+        if config_sections:
+            save(lambda cfg: apply_preferences(cfg, body))
+        if body.location is not None:
+            # A new place: forget what was cached for the old one — its
+            # coordinates, and the gridpoint whose time zone is shown above.
+            def forget(st: dict[str, Any]) -> None:
+                st.pop("location_cache", None)
+                st.pop("nws_cache", None)
+
+            update_state(rt.state_path, forget)
+        if body.onboarded is not None:
+            update_state(rt.state_path, lambda st: st.__setitem__("onboarded", body.onboarded))
+        return preferences_json(rt)
+
+    @app.get("/api/presets")
+    def get_presets() -> dict[str, Any]:
+        return {
+            "presets": [
+                {
+                    "key": p.key,
+                    "name": p.name,
+                    "tagline": p.tagline,
+                    "description": p.description,
+                    "target_f": p.target_f,
+                    "min_indoor_f": p.min_indoor_f,
+                    "min_tolerable_outdoor_f": p.min_tolerable_outdoor_f,
+                    "band_f": list(p.band_f) if p.band_f else None,
+                }
+                for p in PRESETS.values()
+            ]
+        }
+
+    @app.get("/api/history")
+    def get_history(days: int = Query(default=30, ge=1, le=365)) -> dict[str, Any]:
+        path = rt.data_log_path
+        if not path.exists():
+            return {"days": days, "events": [], "summary": history.summarize([], days=days)}
+        since = rt.now() - timedelta(days=days)
+        conn = history.connect(path)
+        try:
+            events = history.load_events(conn, since=since)
+        finally:
+            conn.close()
+        return {
+            "days": days,
+            "events": [
+                {
+                    "ts": e.ts.isoformat(),
+                    "action": e.action,
+                    "cause": e.cause,
+                    "title": e.title,
+                    "reason": e.reason,
+                    "windows": list(e.windows),
+                    "indoor_f": e.indoor_f,
+                    "outdoor_f": e.outdoor_f,
+                    "notified": e.notified,
+                }
+                for e in events
+            ],
+            "summary": history.summarize(events, days=days),
+        }
+
+    @app.post("/api/location/lookup")
+    def post_location_lookup(payload: GeocodeIn) -> dict[str, Any]:
+        """Resolve an address and check the forecast covers it. Saves nothing."""
+        try:
+            result = do_geocode(payload.address)
+        except GeocodeError as e:
+            raise HTTPException(422, str(e))
+        timezone_name: str | None = None
+        forecast_available = True
+        detail: str | None = None
+        if provider is None:
+            try:
+                timezone_name = NWSProvider(result.latitude, result.longitude).timezone()
+            except WeatherError as e:
+                forecast_available = False
+                detail = str(e)
+        return {
+            "matched_address": result.matched_address,
+            "latitude": result.latitude,
+            "longitude": result.longitude,
+            "timezone": timezone_name,
+            "forecast_available": forecast_available,
+            "detail": detail,
+        }
+
+    @app.post("/api/indoor-temp")
+    def post_indoor_temp(payload: IndoorTempIn) -> dict[str, Any]:
+        now = rt.now()
+        update_state(rt.state_path, lambda st: set_indoor_temp(st, payload.temperature_f, now))
+        return {"ok": True, "indoor_f": payload.temperature_f}
+
+    @app.get("/api/push/public-key")
+    @app.get("/api/vapid-public")
+    def get_vapid_public() -> dict[str, Any]:
+        wp = rt.cfg.notifications.web_push
+        if not wp or not wp.vapid_public_key:
+            raise HTTPException(status_code=404, detail="web push not configured")
+        return {"public_key": wp.vapid_public_key}
+
+    @app.post("/api/push/subscribe")
+    @app.post("/api/subscribe")
+    def post_subscribe(sub: SubscriptionIn) -> dict[str, Any]:
+        def add(st: dict[str, Any]) -> tuple[bool, int]:
+            added = add_subscription(st, sub.model_dump(exclude_none=True))
+            return added, len(list_subscriptions(st))
+
+        added, total = update_state(rt.state_path, add)
+        return {"ok": True, "added": added, "total": total}
+
+    @app.post("/api/push/unsubscribe")
+    @app.post("/api/unsubscribe")
+    def post_unsubscribe(payload: UnsubscribeIn) -> dict[str, Any]:
+        removed = update_state(
+            rt.state_path, lambda st: remove_subscription(st, payload.endpoint)
+        )
+        return {"ok": True, "removed": removed}
+
+    @app.post("/api/notifications/test")
+    def post_test_notification() -> dict[str, Any]:
+        try:
+            rt.notifier().send(
+                "BreezeBot test", "If you can read this, notifications are working."
+            )
+        except Exception as e:  # noqa: BLE001 — report whatever the channel said.
+            raise HTTPException(502, f"Could not send: {e}")
+        return {"ok": True, "services": list(rt.cfg.notifications.services)}
+
+    @app.get("/api/savings")
+    def get_savings() -> dict[str, Any]:
+        path = rt.data_log_path
+        if not path.exists():
+            return {"model": None, "reason": "no data yet"}
+        conn = connect(path)
+        try:
+            obs = load_observations(conn)
+        finally:
+            conn.close()
+        open_events = count_open_events(obs)
+        model = fit_model(obs)
+        if model is None:
+            return {
+                "model": None,
+                "samples": len(obs),
+                "open_events_counted": open_events,
+                "reason": "insufficient data",
+            }
+        kwh, dollars = estimate_savings(
+            model, hours_avoided=open_events * AC_HOURS_AVOIDED_PER_NIGHT
+        )
+        return {
+            "model": {
+                "alpha_ventilation": model.alpha_ventilation,
+                "beta_solar": model.beta_solar,
+                "gamma_hvac": model.gamma_hvac,
+                "r_squared": model.r_squared,
+                "sample_count": model.sample_count,
+                "duration_hours": model.duration_hours,
+            },
+            "kwh_saved": kwh,
+            "dollars_saved": dollars,
+            "open_events_counted": open_events,
+        }
+
+    # ---- endpoints from the first version of the app ----
 
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
-        state = read_state(state_path)
-        indoor, source_name = read_indoor_temp(cfg, state)
-        forecast = get_provider().hourly_forecast(hours=12)
-        now = now_local()
-        rec = decide_actions(
-            indoor, forecast, cfg.windows, now,
-            schedule=cfg.schedule, prefs=cfg.prefs,
-            comfort_floor=cfg.comfort_floor, warnings=cfg.warnings,
-        )
-        title, body = format_notification(rec)
+        snap = snapshot()
+        cfg = rt.cfg
+        now = snap.now
+        decision = _decision_json(snap.decision, cfg)
         today = cfg.schedule.for_weekday(now.weekday())
+        assert cfg.location is not None
         return {
             "now": now.isoformat(),
-            "indoor_f": indoor,
-            "indoor_source": source_name,
+            "indoor_f": snap.indoor_f,
+            "indoor_source": snap.indoor_source,
             "today": {
                 "weekday": WEEKDAY_KEYS[now.weekday()],
                 "target_f": today.target_f,
@@ -122,13 +662,13 @@ def create_app(
                 "home_all_day": today.home_all_day,
             },
             "recommendation": {
-                "action": rec.action,
-                "title": title,
-                "body": body,
-                "windows": rec.eligible_windows,
-                "open_at": rec.open_at.isoformat() if rec.open_at else None,
-                "close_at": rec.close_at.isoformat() if rec.close_at else None,
-                "warnings": rec.warnings or [],
+                "action": decision["action"],
+                "title": decision["title"],
+                "body": decision["body"],
+                "windows": list(snap.decision.eligible_windows),
+                "open_at": decision["open_at"],
+                "close_at": decision["close_at"],
+                "warnings": decision["warnings"],
             },
             "forecast_head": [
                 {
@@ -137,8 +677,9 @@ def create_app(
                     "wind_mph": h.wind_speed_mph,
                     "rain_pct": h.rain_chance_pct,
                 }
-                for h in forecast[:6]
+                for h in snap.forecast[:6]
             ],
+            "problems": [{"source": p.source, "message": p.message} for p in snap.problems],
             "location": {
                 "address": cfg.location.address,
                 "latitude": cfg.location.latitude,
@@ -148,38 +689,33 @@ def create_app(
 
     @app.get("/api/forecast")
     def get_forecast() -> dict[str, Any]:
-        hours = get_provider().hourly_forecast(hours=12)
-        return {
-            "hours": [
-                {
-                    "ts": h.timestamp.isoformat(),
-                    "temp_f": h.temperature_f,
-                    "wind_mph": h.wind_speed_mph,
-                    "gust_mph": h.wind_gust_mph,
-                    "wind_dir_deg": h.wind_direction_deg,
-                    "rain_pct": h.rain_chance_pct,
-                }
-                for h in hours
-            ]
-        }
+        if not rt.is_set_up:
+            raise HTTPException(409, "No location is set yet.")
+        hours, _, problems = rt.forecast()
+        if not hours and problems:
+            raise HTTPException(503, problems[0].message)
+        return {"hours": [_hour_json(h) for h in hours]}
 
     @app.get("/api/schedule")
     def get_schedule() -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key in WEEKDAY_KEYS:
-            day = getattr(cfg.schedule, key)
-            out[key] = {
-                "target_f": day.target_f,
-                "leave_at": day.leave_at.isoformat() if day.leave_at else None,
-                "home_all_day": day.home_all_day,
+        schedule = rt.cfg.schedule
+        return {
+            key: {
+                "target_f": getattr(schedule, key).target_f,
+                "leave_at": (
+                    getattr(schedule, key).leave_at.isoformat()
+                    if getattr(schedule, key).leave_at else None
+                ),
+                "home_all_day": getattr(schedule, key).home_all_day,
             }
-        return out
+            for key in WEEKDAY_KEYS
+        }
 
     @app.post("/api/schedule/{day}")
     def post_schedule_day(day: str, payload: DayIn) -> dict[str, Any]:
         if day not in WEEKDAY_KEYS:
             raise HTTPException(400, f"unknown day {day!r}")
-        current = getattr(cfg.schedule, day)
+        current = getattr(rt.cfg.schedule, day)
         new_target = payload.target_f if payload.target_f is not None else current.target_f
         new_home = payload.home_all_day if payload.home_all_day is not None else current.home_all_day
         if payload.leave_at is None:
@@ -193,20 +729,9 @@ def create_app(
                 raise HTTPException(400, f"invalid leave_at {payload.leave_at!r}; expected HH:MM")
         if new_home:
             new_leave = None
-        setattr(cfg.schedule, day, DaySchedule(
-            target_f=new_target,
-            leave_at=new_leave,
-            home_all_day=new_home,
-        ))
-        _save_config()
+        new_day = DaySchedule(target_f=new_target, leave_at=new_leave, home_all_day=new_home)
+        save(lambda cfg: setattr(cfg.schedule, day, new_day))
         return {"ok": True, "day": day}
-
-    @app.post("/api/indoor-temp")
-    def post_indoor_temp(payload: IndoorTempIn) -> dict[str, Any]:
-        st = read_state(state_path)
-        set_indoor_temp(st, payload.temperature_f, now_local())
-        write_state(state_path, st)
-        return {"ok": True, "indoor_f": payload.temperature_f}
 
     @app.post("/api/geocode")
     def post_geocode(payload: GeocodeIn) -> dict[str, Any]:
@@ -214,15 +739,18 @@ def create_app(
             result = do_geocode(payload.address)
         except GeocodeError as e:
             raise HTTPException(400, str(e))
-        cfg.location.address = result.matched_address
-        cfg.location.latitude = result.latitude
-        cfg.location.longitude = result.longitude
-        if config_path is not None:
-            _save_config()
+
+        def relocate(cfg: AppConfig) -> None:
+            cfg.location = Location(
+                address=result.matched_address,
+                latitude=result.latitude,
+                longitude=result.longitude,
+                timezone=cfg.location.timezone if cfg.location else None,
+            )
+
+        rt.store.update(relocate, persist=rt.store.can_persist)
         # Clear the cache so the next poll re-resolves.
-        st = read_state(state_path)
-        st.pop("location_cache", None)
-        write_state(state_path, st)
+        update_state(rt.state_path, lambda st: st.pop("location_cache", None))
         return {
             "ok": True,
             "matched_address": result.matched_address,
@@ -230,81 +758,51 @@ def create_app(
             "longitude": result.longitude,
         }
 
-    @app.get("/api/vapid-public")
-    def get_vapid_public() -> dict[str, Any]:
-        wp = cfg.notifications.web_push
-        if not wp or not wp.vapid_public_key:
-            raise HTTPException(status_code=404, detail="web push not configured")
-        return {"public_key": wp.vapid_public_key}
+    @app.get("/healthz")
+    def healthz() -> JSONResponse:
+        return JSONResponse({"ok": True, "version": __version__})
 
-    @app.post("/api/subscribe")
-    def post_subscribe(sub: SubscriptionIn) -> dict[str, Any]:
-        st = read_state(state_path)
-        added = add_subscription(st, sub.model_dump(exclude_none=True))
-        if added:
-            write_state(state_path, st)
-        return {"ok": True, "added": added, "total": len(list_subscriptions(st))}
-
-    @app.post("/api/unsubscribe")
-    def post_unsubscribe(payload: UnsubscribeIn) -> dict[str, Any]:
-        st = read_state(state_path)
-        removed = remove_subscription(st, payload.endpoint)
-        if removed:
-            write_state(state_path, st)
-        return {"ok": True, "removed": removed}
-
-    @app.get("/api/savings")
-    def get_savings() -> dict[str, Any]:
-        path = Path(cfg.web.data_log_path)
-        if not path.exists():
-            return {"model": None, "reason": "no data yet"}
-        conn = connect(path)
-        try:
-            obs = load_observations(conn)
-        finally:
-            conn.close()
-        model = fit_model(obs)
-        if model is None:
-            return {"model": None, "samples": len(obs), "reason": "insufficient data"}
-        open_actions = sum(1 for o in obs if o.action == "open")
-        kwh, dollars = estimate_savings(model, hours_avoided=open_actions * 6.0)
-        return {
-            "model": {
-                "alpha_ventilation": model.alpha_ventilation,
-                "beta_solar": model.beta_solar,
-                "gamma_hvac": model.gamma_hvac,
-                "r_squared": model.r_squared,
-                "sample_count": model.sample_count,
-                "duration_hours": model.duration_hours,
-            },
-            "kwh_saved": kwh,
-            "dollars_saved": dollars,
-            "open_events_counted": open_actions,
-        }
+    # ---- the web app itself ----
 
     if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-        @app.get("/")
-        def index() -> FileResponse:
-            return FileResponse(STATIC_DIR / "index.html")
+        @app.get("/config.js")
+        def config_js() -> Response:
+            # Served from here, the app's backend is this same origin.
+            return Response(
+                'window.BREEZEBOT_API_URL = "";\n',
+                media_type="application/javascript",
+                headers={"Cache-Control": "no-store"},
+            )
 
         @app.get("/sw.js")
         def service_worker() -> FileResponse:
-            return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript")
+            return FileResponse(
+                STATIC_DIR / "sw.js",
+                media_type="application/javascript",
+                headers={"Cache-Control": "no-cache"},
+            )
 
         @app.get("/manifest.webmanifest")
         def manifest() -> FileResponse:
-            return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+            return FileResponse(
+                STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json"
+            )
 
-    @app.get("/healthz")
-    def healthz() -> JSONResponse:
-        return JSONResponse({"ok": True})
+        # Old bookmarks and installed copies of the first app asked for /static/*.
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="app")
 
     return app
 
 
-def run_server(cfg: AppConfig, state_path: Path, config_path: Path | None = None) -> None:
+def run_server(
+    cfg: AppConfig | ConfigStore | Runtime,
+    state_path: Path | None = None,
+    config_path: Path | None = None,
+) -> None:
     import uvicorn
+
     app = create_app(cfg, state_path, config_path=config_path)
-    uvicorn.run(app, host=cfg.web.host, port=cfg.web.port, log_level="info")
+    web = app.state.runtime.cfg.web
+    uvicorn.run(app, host=web.host, port=web.port, log_level="info")

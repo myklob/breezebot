@@ -1,0 +1,109 @@
+# BreezeBot: every setting, with its default or a typical value.
+#
+# You don't need to copy this file. `nightcool run` writes a short
+# config.yaml on first start and the web app fills in the rest;
+# `nightcool init` does the same from the terminal. Use this as a reference
+# for what can go in that file. Edits are picked up without a restart.
+
+location:
+  address: "1600 Pennsylvania Ave NW, Washington DC"
+  # Looked up from the address (US Census geocoder) and the forecast
+  # (National Weather Service) the first time. Set them yourself to skip
+  # the lookup or to correct it.
+  # latitude: 38.8977
+  # longitude: -77.0365
+  # timezone: "America/New_York"
+
+# The comfort preset the numbers below started from:
+# comfort_first | energy_saver | cool_sleeper | custom
+preset: energy_saver
+
+# Per day: the temperature you want the house at, and when you leave.
+#   target_f      the indoor temperature to cool down to
+#   leave_at      when you usually head out; you're told to close up first
+#   home_all_day  use this instead of leave_at on days you stay in
+schedule:
+  mon: { target_f: 68, leave_at: "07:30" }
+  tue: { target_f: 68, leave_at: "07:30" }
+  wed: { target_f: 68, leave_at: "07:30" }
+  thu: { target_f: 68, leave_at: "07:30" }
+  fri: { target_f: 68, leave_at: "07:30" }
+  sat: { target_f: 68, home_all_day: true }
+  sun: { target_f: 68, home_all_day: true }
+
+comfort_floor:
+  min_indoor_f: 64            # Close up before the house gets colder than this.
+
+prefs:
+  hysteresis_f: 2.5           # Outside must be this much cooler than inside to bother.
+  min_tolerable_outdoor_f: 50 # Never ask for air colder than this.
+  quiet_hours_start: "22:30"  # No "open" messages after this...
+  quiet_hours_end: "06:00"    # ...until this. "Close" messages always get through.
+
+# Per-window warnings. All off by default.
+warnings:
+  warn_on_rain: false         # Skip exposed windows when rain is likely.
+  max_rain_chance_pct: 20
+  warn_on_gusts: false        # Skip windows marked `unsecure` when it's gusty.
+  max_gust_mph: 18
+  bad_wind_sector_deg: null   # [from, to] in compass degrees, e.g. [225, 315]
+                              # to keep out wind from the west.
+
+# Whole-house gates. Off until you set a number.
+gating:
+  max_dew_point_f: null       # Humid air. 60 is comfortable, 65 sticky, 70 oppressive.
+  max_aqi: null               # US AQI. 100 is the top of "moderate".
+  aqi_provider: auto          # auto | airnow | purpleair | open_meteo
+  # airnow_api_key: ""        # Free: https://docs.airnowapi.org/
+  # purpleair_api_key: ""     # https://develop.purpleair.com/
+  # With no keys, `auto` uses Open-Meteo, which needs none.
+
+indoor_temp:
+  source: manual              # manual | sensor_file | nest | ble
+  manual_default_f: 72        # Used until you enter a reading.
+  # sensor_file_path: "/var/lib/breezebot/indoor.tempf"   # a file holding one number, °F
+  # nest:                     # Google Smart Device Management
+  #   project_id: ""
+  #   client_id: ""
+  #   client_secret: ""
+  #   refresh_token: ""
+  #   device_id: ""
+  # ble:                      # a Bluetooth thermometer, via a cache file its reader keeps
+  #   mac: "AA:BB:CC:DD:EE:FF"
+  #   cache_file: "/var/lib/breezebot/upstairs.tempf"
+
+# One entry is enough. List more when they differ.
+#   exposure            exposed | covered (under an eave) | tiled (rain doesn't matter)
+#   security            secure | unsecure (loose papers, light curtains)
+#   on_bad_wind_sector  true for windows facing `bad_wind_sector_deg`
+windows:
+  - { id: bedroom, name: "Bedroom", exposure: exposed, security: secure }
+  - { id: bath, name: "Bathroom", exposure: tiled, security: secure }
+  - { id: office, name: "Office", exposure: covered, security: unsecure, on_bad_wind_sector: true }
+
+notifications:
+  # Any of: web_push, ntfy, pushover, email, console.
+  services: [console]
+  # ntfy_topic: "breezebot-some-long-random-string"   # anyone who knows it can read it
+  # ntfy_server: "https://ntfy.sh"
+  # pushover_user_key: ""
+  # pushover_app_token: ""
+  # web_push:                 # Made for you when you turn on browser
+  #   vapid_public_key: ""    # notifications in the app; or run
+  #   vapid_private_key: ""   # `nightcool web-push-keys`.
+  #   vapid_subject: "mailto:you@example.com"
+  # email:
+  #   smtp_host: "smtp.example.com"
+  #   smtp_port: 587
+  #   starttls: true
+  #   username: ""
+  #   password: ""
+  #   from_addr: "breezebot@example.com"
+  #   to_addr: "you@example.com"
+
+web:
+  host: "127.0.0.1"           # 0.0.0.0 to reach the app from other devices.
+                              # There is no login: trusted networks only.
+  port: 8765
+  data_log_path: "data_log.sqlite"
+  # cors_origins: ["https://app.example.com"]   # only if the web app is hosted elsewhere

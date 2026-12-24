@@ -1,78 +1,70 @@
-"""Configuration models and YAML loader.
+"""Configuration models, YAML loader, and the on-disk config store.
 
-The user describes their house and preferences in a single YAML file. This module
-validates it with pydantic v2 and exposes typed objects to the rest of the app.
+The user describes their house and preferences in a single YAML file. This
+module validates it with pydantic v2 and exposes typed objects to the rest
+of the app. The engine-facing models (schedule, prefs, warnings, gating,
+windows) live in `models.py` and are re-exported here.
 """
 from __future__ import annotations
 
-from datetime import time
+import os
+import tempfile
+import threading
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
+from datetime import time
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .models import (
+    WEEKDAY_KEYS,
+    ComfortFloor,
+    DailySchedule,
+    DaySchedule,
+    Exposure,
+    Gating,
+    Location,
+    Prefs,
+    Security,
+    WarningPrefs,
+    Window,
+)
 
-WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-
-
-class Exposure(str, Enum):
-    """Where rain ends up if it hits this window."""
-
-    EXPOSED = "exposed"   # Rain inside is a problem.
-    COVERED = "covered"   # Eave or awning; light rain is fine.
-    TILED = "tiled"       # Bathroom; rain is fine.
-
-
-class Security(str, Enum):
-    """Whether contents near this window can blow around."""
-
-    SECURE = "secure"
-    UNSECURE = "unsecure"
-
-
-class Location(BaseModel):
-    """Where the house is.
-
-    You can give either an `address` (we'll geocode it via the US Census
-    Geocoder) or explicit `latitude`/`longitude`. If you give both, the
-    coordinates win and the address is informational.
-    """
-
-    address: str | None = None
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
-    timezone: str = "America/Denver"
-
-    @model_validator(mode="after")
-    def _require_some_location(self) -> "Location":
-        has_coords = self.latitude is not None and self.longitude is not None
-        if not has_coords and not self.address:
-            raise ValueError(
-                "location requires either 'address' or both 'latitude' and 'longitude'"
-            )
-        return self
-
-
-class DaySchedule(BaseModel):
-    """One day's comfort target and routine.
-
-    `target_f` is the temperature you'd like the house to be at by the
-    time you wake up (or, on `home_all_day` days, throughout the day).
-    `leave_at` is the time you typically leave the house — if a CLOSE
-    opportunity falls before this time on a weekday, NightCool assumes
-    you'll close on the way out and skips the notification. Set
-    `home_all_day` for weekends, days off, or WFH days; the app then
-    also looks for daytime cooling opportunities.
-    """
-
-    target_f: float = 65.0
-    leave_at: time | None = None
-    home_all_day: bool = False
+__all__ = [
+    "WEEKDAY_KEYS",
+    "AppConfig",
+    "AqiProviderKind",
+    "BLESensorConfig",
+    "ComfortFloor",
+    "ConfigStore",
+    "DailySchedule",
+    "DaySchedule",
+    "EmailConfig",
+    "Exposure",
+    "Gating",
+    "GatingConfig",
+    "IndoorSourceKind",
+    "IndoorTempConfig",
+    "Location",
+    "NestConfig",
+    "NotificationConfig",
+    "Prefs",
+    "Security",
+    "ServiceName",
+    "WarningPrefs",
+    "WebPushConfig",
+    "WebServerConfig",
+    "Window",
+    "dump_config",
+    "load_config",
+    "save_config",
+]
 
 
-def _default_schedule() -> "DailySchedule":
+def _default_schedule() -> DailySchedule:
     """A reasonable starter schedule: 65 °F, 7:30 weekday departures,
     home all weekend."""
     weekday = DaySchedule(target_f=65.0, leave_at=time(7, 30))
@@ -83,93 +75,32 @@ def _default_schedule() -> "DailySchedule":
     )
 
 
-class DailySchedule(BaseModel):
-    """A target + routine for each day of the week."""
-
-    mon: DaySchedule = Field(default_factory=DaySchedule)
-    tue: DaySchedule = Field(default_factory=DaySchedule)
-    wed: DaySchedule = Field(default_factory=DaySchedule)
-    thu: DaySchedule = Field(default_factory=DaySchedule)
-    fri: DaySchedule = Field(default_factory=DaySchedule)
-    sat: DaySchedule = Field(default_factory=lambda: DaySchedule(home_all_day=True))
-    sun: DaySchedule = Field(default_factory=lambda: DaySchedule(home_all_day=True))
-
-    def for_weekday(self, weekday: int) -> DaySchedule:
-        """Look up the schedule for Python's `datetime.weekday()` (Mon=0)."""
-        return getattr(self, WEEKDAY_KEYS[weekday % 7])
+def _default_windows() -> list[Window]:
+    """One stand-in for "the windows" until the user lists theirs."""
+    return [Window(id="all", name="All windows")]
 
 
-class ComfortFloor(BaseModel):
-    """The "don't let the house get too cold" guard.
+AqiProviderKind = Literal["auto", "airnow", "purpleair", "open_meteo"]
 
-    When NightCool predicts that opening the windows would let indoor
-    temperature drop below `min_indoor_f`, it shortens the close-by
-    time so the house stops at the floor — or suppresses the OPEN
-    entirely if even a brief opening would overshoot.
+
+class GatingConfig(Gating):
+    """The `gating:` section: the engine's gates plus where AQI comes from.
+
+    `aqi_provider` picks the first source to try; the others are used as
+    fallbacks when they are usable:
+
+    - `airnow` — the EPA's official monitors. Needs a free API key from
+      https://docs.airnowapi.org/.
+    - `purpleair` — community sensors, denser and faster to react to
+      smoke. Needs an API key from https://develop.purpleair.com/.
+    - `open_meteo` — modeled US AQI from open-meteo.com. No key.
+    - `auto` — AirNow if it has a key, then PurpleAir if it has a key,
+      then Open-Meteo.
     """
 
-    min_indoor_f: float = 60.0
-
-
-class Prefs(BaseModel):
-    """House-wide knobs that don't fit the daily schedule."""
-
-    hysteresis_f: float = 2.5
-    """Outdoor must be this much cooler than indoor to qualify as a
-    cooling opportunity. Prevents flapping on tiny deltas."""
-
-    min_tolerable_outdoor_f: float = 50.0
-    """Hard floor on outdoor temperature regardless of indoor temp;
-    nobody wants air this cold blowing in."""
-
-    quiet_hours_start: time = time(22, 30)
-    """Suppress OPEN notifications after this local time."""
-
-    quiet_hours_end: time = time(6, 0)
-    """Resume OPEN notifications after this local time."""
-
-
-class WarningPrefs(BaseModel):
-    """Opt-in alerts about *secondary* concerns while windows are open.
-
-    All of these default to "off" (None / False) — turn on only the ones
-    that matter to your house.
-    """
-
-    warn_on_rain: bool = False
-    """If true, exposed windows are excluded when rain chance exceeds
-    `max_rain_chance_pct`."""
-
-    max_rain_chance_pct: float = 20.0
-
-    warn_on_gusts: bool = False
-    """If true, windows marked `unsecure` (loose paperwork, light
-    curtains) are excluded when forecast gusts exceed `max_gust_mph`."""
-
-    max_gust_mph: float = 18.0
-
-    bad_wind_sector_deg: tuple[float, float] | None = None
-    """Set to [lo, hi] degrees if you have a wind direction you don't
-    want air coming from — neighbor's smoking, a landfill, a road, an
-    allergen source. Wraps around: [350, 10] covers the 20° arc around
-    true north."""
-
-    max_dew_point_f: float | None = None
-    """Block opening windows when the outdoor dew point exceeds this value.
-    A 70 °F night at 70 °F dew point feels miserable indoors even though the
-    raw temperature would normally qualify as a cooling opportunity. 60 °F
-    is "comfortable"; 65 °F is "noticeable"; above 70 °F is "oppressive".
-    Leave as None to disable the gate."""
-
-    @field_validator("bad_wind_sector_deg")
-    @classmethod
-    def _check_sector(cls, v: tuple[float, float] | None) -> tuple[float, float] | None:
-        if v is None:
-            return v
-        lo, hi = v
-        if not (0 <= lo < 360 and 0 <= hi < 360):
-            raise ValueError("bad_wind_sector_deg values must be in [0, 360)")
-        return v
+    aqi_provider: AqiProviderKind = "auto"
+    airnow_api_key: str | None = None
+    purpleair_api_key: str | None = None
 
 
 class IndoorSourceKind(str, Enum):
@@ -224,16 +155,6 @@ class IndoorTempConfig(BaseModel):
     ble: BLESensorConfig | None = None
 
 
-class Window(BaseModel):
-    """One window in the house."""
-
-    id: str
-    name: str
-    exposure: Exposure
-    security: Security
-    on_bad_wind_sector: bool = False
-
-
 class WebPushConfig(BaseModel):
     """VAPID keys + admin contact for browser push.
 
@@ -246,15 +167,56 @@ class WebPushConfig(BaseModel):
     vapid_subject: str = "mailto:owner@example.invalid"
 
 
-class NotificationConfig(BaseModel):
-    """Push notification backend selection."""
+class EmailConfig(BaseModel):
+    """SMTP settings for the email channel. A backup channel: fine for a
+    morning summary, not for "it's raining in the bedroom right now"."""
 
-    service: Literal["ntfy", "pushover", "console", "web_push"] = "console"
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    username: str | None = None
+    password: str | None = None
+    from_addr: str | None = None
+    to_addr: str | None = None
+    starttls: bool = True
+
+
+ServiceName = Literal["console", "web_push", "ntfy", "pushover", "email"]
+
+
+class NotificationConfig(BaseModel):
+    """Which notification channels to use, and their settings.
+
+    `services` lists every channel a notification goes to. The older
+    single-channel spelling `service: ntfy` is still accepted.
+    """
+
+    services: list[ServiceName] = Field(default_factory=lambda: ["console"])
     ntfy_topic: str | None = None
     ntfy_server: str = "https://ntfy.sh"
     pushover_user_key: str | None = None
     pushover_app_token: str | None = None
     web_push: WebPushConfig | None = None
+    email: EmailConfig | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_single_service(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "service" in data:
+            data = dict(data)
+            single = data.pop("service")
+            if "services" not in data and single is not None:
+                data["services"] = [single]
+        return data
+
+    @field_validator("services")
+    @classmethod
+    def _dedupe_services(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(v))
+
+    @property
+    def service(self) -> str:
+        """The first configured channel (the pre-multi-channel field)."""
+        return self.services[0] if self.services else "console"
 
 
 class WebServerConfig(BaseModel):
@@ -264,20 +226,44 @@ class WebServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8765
     data_log_path: Path = Path("data_log.sqlite")
+    # Only for a frontend served from somewhere else (e.g. a static host)
+    # that should be allowed to call this API from the browser.
+    cors_origins: list[str] = Field(default_factory=list)
 
 
 class AppConfig(BaseModel):
     """Top-level config: a complete description of the install."""
 
-    location: Location
+    # None until setup has been done (the app's onboarding fills it in).
+    location: Location | None = None
+    preset: str | None = None
     schedule: DailySchedule = Field(default_factory=_default_schedule)
     comfort_floor: ComfortFloor = Field(default_factory=ComfortFloor)
     prefs: Prefs = Field(default_factory=Prefs)
     warnings: WarningPrefs = Field(default_factory=WarningPrefs)
+    gating: GatingConfig = Field(default_factory=GatingConfig)
     indoor_temp: IndoorTempConfig = Field(default_factory=IndoorTempConfig)
-    windows: list[Window]
+    windows: list[Window] = Field(default_factory=_default_windows)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
     web: WebServerConfig = Field(default_factory=WebServerConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_dew_point_gate(cls, data: Any) -> Any:
+        """`warnings.max_dew_point_f` (0.1.x) moved to `gating.max_dew_point_f`."""
+        if not isinstance(data, dict):
+            return data
+        warnings = data.get("warnings")
+        if isinstance(warnings, dict) and "max_dew_point_f" in warnings:
+            data = dict(data)
+            warnings = dict(warnings)
+            legacy = warnings.pop("max_dew_point_f")
+            data["warnings"] = warnings
+            gating = dict(data.get("gating") or {})
+            if gating.get("max_dew_point_f") is None:
+                gating["max_dew_point_f"] = legacy
+            data["gating"] = gating
+        return data
 
     @field_validator("windows")
     @classmethod
@@ -287,9 +273,141 @@ class AppConfig(BaseModel):
             raise ValueError("window ids must be unique")
         return v
 
+    @model_validator(mode="after")
+    def _check_timezone(self) -> "AppConfig":
+        tz = self.location.timezone if self.location is not None else None
+        if tz is not None:
+            try:
+                ZoneInfo(tz)
+            except (ZoneInfoNotFoundError, ValueError) as e:
+                raise ValueError(
+                    f"location.timezone {tz!r} is not a known IANA time zone "
+                    f"(expected something like 'America/Denver')"
+                ) from e
+        return self
+
 
 def load_config(path: Path) -> AppConfig:
     """Load and validate config.yaml from disk."""
     with Path(path).open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
+        try:
+            raw = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            # One line: this is shown as a CLI error and in the app's problem list.
+            raise ValueError(f"{path} is not valid YAML: {' '.join(str(e).split())}") from e
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path} is empty or is not a YAML mapping")
     return AppConfig.model_validate(raw)
+
+
+def dump_config(cfg: AppConfig) -> str:
+    """Serialize `cfg` to YAML text."""
+    data = cfg.model_dump(mode="json", exclude_none=True)
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write `text` to `path` via a temp file + rename, so a crash mid-write
+    can't leave a half-written file behind."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_config(path: Path, cfg: AppConfig) -> None:
+    """Atomically write `cfg` to `path` as YAML. Comments are not preserved."""
+    _atomic_write_text(Path(path), dump_config(cfg))
+
+
+class ConfigStore:
+    """The current config, kept in step with config.yaml.
+
+    The daemon and the web server are usually separate processes that both
+    read the same file — and the web UI, the CLI and a text editor can all
+    change it. `get()` re-reads the file whenever it has changed on disk,
+    so an edit made anywhere reaches everyone without a restart.
+    `update()` applies a change and writes it back atomically.
+
+    Without a path (tests, or an embedder that manages its own config) the
+    store just holds the object in memory.
+
+    The live `AppConfig` object is updated in place, so references handed
+    out earlier stay current.
+    """
+
+    def __init__(self, cfg: AppConfig, path: Path | None = None) -> None:
+        self._cfg = cfg
+        self._path = Path(path) if path is not None else None
+        self._lock = threading.RLock()
+        self._mtime = self._stat_mtime()
+        self.last_error: str | None = None
+
+    @classmethod
+    def from_path(cls, path: Path) -> "ConfigStore":
+        return cls(load_config(path), path)
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    @property
+    def can_persist(self) -> bool:
+        return self._path is not None
+
+    def _stat_mtime(self) -> int | None:
+        if self._path is None:
+            return None
+        try:
+            return self._path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _adopt(self, fresh: AppConfig) -> None:
+        for name in AppConfig.model_fields:
+            setattr(self._cfg, name, getattr(fresh, name))
+
+    def get(self) -> AppConfig:
+        """The current config, reloaded first if the file changed.
+
+        A file that no longer parses or validates is ignored (the last good
+        config stays in effect) and the problem is recorded in `last_error`.
+        """
+        with self._lock:
+            mtime = self._stat_mtime()
+            if mtime is not None and mtime != self._mtime:
+                self._mtime = mtime
+                try:
+                    self._adopt(load_config(self._path))  # type: ignore[arg-type]
+                    self.last_error = None
+                except Exception as e:  # noqa: BLE001 — any bad edit must not kill us.
+                    self.last_error = f"{self._path}: {e}"
+            return self._cfg
+
+    def update(self, mutate: Callable[[AppConfig], None], *, persist: bool = True) -> AppConfig:
+        """Apply `mutate` to a copy, validate, write it out, then adopt it.
+
+        Raises pydantic's ValidationError (nothing is changed) if the result
+        is not a valid config. With `persist=True` and no backing file,
+        raises RuntimeError.
+        """
+        with self._lock:
+            if persist and self._path is None:
+                raise RuntimeError("no config file to persist to")
+            current = self.get()
+            draft = current.model_copy(deep=True)
+            mutate(draft)
+            fresh = AppConfig.model_validate(draft.model_dump())
+            if persist and self._path is not None:
+                save_config(self._path, fresh)
+                self._mtime = self._stat_mtime()
+            self._adopt(fresh)
+            return self._cfg

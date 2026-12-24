@@ -2,6 +2,25 @@
 
 This document is the working brief for the next phase of BreezeBot development. It captures architectural decisions, sequences the work into phases, and notes what must NOT change. Hand this file (or sections of it) to Claude Code or any contributor as their working brief.
 
+## Where each part stands
+
+The plan below is kept as it was written. This is what has happened to it.
+
+| Part | State |
+|---|---|
+| 1.1 Dew point gate | Done |
+| 1.2 AQI provider | Done. PurpleAir now needs a key too, so with no keys at all the app uses Open-Meteo's air-quality model. |
+| 1.3 Comfort presets | Done |
+| 1.4 PWA redesign | Done |
+| 2 Pure engine | Done: `src/nightcool/engine.py` |
+| 3 Serverless backend | Built and tested locally. **Not deployed.** Households are listed from D1, not KV. |
+| 4 Authentication | Built and tested locally. Google and Apple need real client ids before they can be tried for real. Sessions are written by hand because Lucia has been retired. |
+| 5 Production frontend | Built. **Not deployed.** |
+| 6 Installers | Linux packages and `install.sh` built and run. **The Windows and macOS builds and the release workflow have never been run.** |
+
+Still open: deploying ([DEPLOY.md](DEPLOY.md)), the week-long comparison with a
+self-hosted copy, address autocomplete, and code signing for Windows and macOS.
+
 ## 0. Context: where we are today
 
 BreezeBot is a Python (~89%) night-cooling decision engine with an optional PWA frontend. It:

@@ -1,0 +1,42 @@
+# System-wide BreezeBot service: the polling loop and the web app in one
+# process (`nightcool run`), as the unprivileged user `breezebot`.
+#
+# The .deb installs this file as it is. To use it with your own install
+# (for example a virtualenv), create the user, copy the file to
+# /etc/systemd/system/ and point the /usr/bin/nightcool path at your
+# `nightcool`. docs/INSTALL.md has the steps.
+#
+# Config, state and history live in /var/lib/breezebot. `nightcool run`
+# writes a starter config on first start; change it from the web app or edit
+# /var/lib/breezebot/config.yaml. Edits are picked up without a restart,
+# except web.host and web.port, which are only read at startup.
+
+[Unit]
+Description=BreezeBot: when to open the windows for free night cooling
+Documentation=https://github.com/myklob/breezebot/blob/main/docs/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=breezebot
+Group=breezebot
+
+# Creates /var/lib/breezebot, owned by the service user. %S is /var/lib.
+StateDirectory=breezebot
+StateDirectoryMode=0750
+WorkingDirectory=%S/breezebot
+Environment=BREEZEBOT_HOME=%S/breezebot
+
+ExecStart=/usr/bin/nightcool run
+Restart=on-failure
+RestartSec=10
+
+# It only needs the network and its own state directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

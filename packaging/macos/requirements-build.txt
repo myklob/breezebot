@@ -1,0 +1,6 @@
+# Build-time tools for the macOS app (packaging/macos/build-app.sh).
+# Briefcase fetches the app template that matches its own version, so stay
+# within one release series.
+briefcase~=0.4.8
+# Converts the web app's PNG icon to .icns.
+pillow>=10

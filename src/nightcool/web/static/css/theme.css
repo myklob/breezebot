@@ -1,0 +1,72 @@
+/*
+ * BreezeBot theme: night sky, with a warm dawn accent.
+ *
+ * Every colour and typeface the app uses is defined here. Change the look
+ * by editing these variables, not the component styles in app.css.
+ */
+
+/* Fonts are served from this folder (SIL Open Font License, see fonts/) so
+   the app makes no third-party requests and still works offline. */
+@font-face {
+  font-family: "Fraunces";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/fraunces.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fraunces";
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/fraunces-italic.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/geist-mono.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Deep navy backgrounds, darkest at the back. */
+  --bg-deep: #0a1628;
+  --bg-sky: #15294a;
+  --bg-card: #122236;
+  --bg-elevated: #1a2d44;
+
+  /* Cool grays for structure and secondary text. */
+  --border: #243a55;
+  --border-strong: #36527a;
+  --text-primary: #f5ede2;
+  --text-secondary: #98a8be;
+  --text-muted: #6b819c;
+
+  /* Warm dawn accent. */
+  --accent: #f4c47a;
+  --accent-warm: #e8946a;
+  --on-accent: #1a1100;
+
+  /* Meaning. */
+  --success: #8ed5a8;
+  --info: #7ab8e0;
+  --danger: #e88080;
+
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-body: "Geist", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --radius-sm: 10px;
+  --radius: 14px;
+  --radius-lg: 20px;
+}

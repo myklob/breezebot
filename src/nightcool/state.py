@@ -1,42 +1,113 @@
 """Tiny JSON-backed state store.
 
-Holds the last-notified action (for dedup), the manually-entered indoor
-temperature, and the list of web-push subscriptions. No database; the file
-lives in the working directory.
+Holds what the user was last told (for dedup), the manually-entered indoor
+temperature, the list of web-push subscriptions and a few caches. No
+database; the file lives next to the config.
+
+The daemon and the web server are usually separate processes writing the
+same file, so every read-modify-write goes through `update_state()`, which
+holds a lock file for the duration. Plain `read_state()` is always safe:
+writes are atomic.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, TypeVar
+
+
+logger = logging.getLogger("nightcool.state")
+T = TypeVar("T")
+
+# Serializes writers inside one process (threads); the lock file handles
+# other processes.
+_process_lock = threading.RLock()
 
 
 def read_state(path: Path) -> dict[str, Any]:
-    """Load state from disk; return empty dict if file is missing."""
+    """Load state from disk; return an empty dict if the file is missing.
+
+    A state file that isn't valid JSON is treated as empty rather than
+    fatal: everything in it can be rebuilt, and a daemon that refuses to
+    start is worse than one that has forgotten a cache.
+    """
     p = Path(path)
-    if not p.exists():
+    try:
+        text = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
-    return json.loads(p.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError as e:
+        logger.warning("%s is not valid JSON (%s); starting from empty state", p, e)
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def write_state(path: Path, state: dict[str, Any]) -> None:
     """Atomically overwrite the state file (write-to-temp then rename)."""
     p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(state, indent=2, default=str)
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".state.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
         os.replace(tmp, p)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Hold an exclusive cross-process lock for `path` (via `<path>.lock`)."""
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _process_lock, open(lock_path, "a+b") as handle:
+        if os.name == "nt":  # pragma: no cover — exercised on Windows only.
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def update_state(path: Path, mutate: Callable[[dict[str, Any]], T]) -> T:
+    """Read the state, apply `mutate` to it, and write it back — all under
+    a lock, so two processes can't overwrite each other's changes.
+
+    Returns whatever `mutate` returns.
+    """
+    p = Path(path)
+    with _locked(p):
+        state = read_state(p)
+        before = json.dumps(state, sort_keys=True, default=str)
+        result = mutate(state)
+        if json.dumps(state, sort_keys=True, default=str) != before:
+            write_state(p, state)
+        return result
 
 
 def get_last_action(state: dict[str, Any]) -> str | None:
@@ -71,14 +142,19 @@ def list_subscriptions(state: dict[str, Any]) -> list[dict[str, Any]]:
 def add_subscription(state: dict[str, Any], subscription: dict[str, Any]) -> bool:
     """Append `subscription` if its endpoint isn't already registered.
 
-    Returns True if newly added.
+    Returns True if newly added. A re-subscribe with fresh keys replaces
+    the stored copy.
     """
     subs = list(state.get("push_subscriptions", []))
     endpoint = subscription.get("endpoint")
     if not endpoint:
         raise ValueError("subscription missing endpoint")
-    if any(s.get("endpoint") == endpoint for s in subs):
-        return False
+    for i, existing in enumerate(subs):
+        if existing.get("endpoint") == endpoint:
+            if existing != subscription:
+                subs[i] = subscription
+                state["push_subscriptions"] = subs
+            return False
     subs.append(subscription)
     state["push_subscriptions"] = subs
     return True
