@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BreezeBot
+GenericName=Night cooling assistant
+Comment=Tells you when to open the windows for free overnight cooling
+Exec=breezebot-desktop
+Icon=breezebot
+Terminal=false
+Categories=Utility;
+Keywords=weather;cooling;windows;temperature;
+StartupNotify=false

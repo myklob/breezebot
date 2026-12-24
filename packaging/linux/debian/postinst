@@ -1,0 +1,38 @@
+#!/bin/sh
+# Create the service user, then enable and start the service (restart it on
+# an upgrade).
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent passwd breezebot >/dev/null; then
+        adduser --system --group --quiet \
+            --home /var/lib/breezebot --no-create-home breezebot
+    fi
+fi
+
+# The rest is what debhelper generates for a packaged systemd unit. It is
+# written out here because the package is assembled with dpkg-deb alone.
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+    # Undo the mask postrm leaves behind when the package was removed, not purged.
+    deb-systemd-helper unmask breezebot.service >/dev/null || true
+
+    # True on a first install, and on an upgrade unless the admin disabled
+    # the service; a disabled service stays disabled.
+    if deb-systemd-helper --quiet was-enabled breezebot.service; then
+        deb-systemd-helper enable breezebot.service >/dev/null || true
+    else
+        deb-systemd-helper update-state breezebot.service >/dev/null || true
+    fi
+
+    # Not in a container or chroot without systemd.
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -n "$2" ]; then
+            deb-systemd-invoke restart breezebot.service >/dev/null || true
+        else
+            deb-systemd-invoke start breezebot.service >/dev/null || true
+        fi
+    fi
+fi
+
+exit 0

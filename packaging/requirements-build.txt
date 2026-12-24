@@ -1,0 +1,7 @@
+# Build-time tools for the PyInstaller desktop builds (packaging/nightcool.spec).
+# The app's own dependencies come from `pip install .`.
+pyinstaller>=6.10,<7
+# Lets PyInstaller turn the PNG app icon into .ico (Windows) and .icns (macOS).
+pillow>=10
+# Bundled so the app carries its own time zone database on every platform.
+tzdata

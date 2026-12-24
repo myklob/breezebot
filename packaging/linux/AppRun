@@ -1,0 +1,13 @@
+#!/bin/sh
+# Entry point of the AppImage.
+#
+# No arguments is a double-click: start the desktop app. With arguments it
+# is the command line, so one file serves both:
+#   ./BreezeBot-x86_64.AppImage --version
+#   ./BreezeBot-x86_64.AppImage run
+APPDIR=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+
+if [ "$#" -gt 0 ]; then
+    exec "$APPDIR/usr/lib/breezebot/nightcool" "$@"
+fi
+exec "$APPDIR/usr/lib/breezebot/breezebot-desktop"

@@ -1,0 +1,28 @@
+#!/bin/sh
+# `remove` keeps the settings and history in /var/lib/breezebot; `purge`
+# deletes them together with the service user.
+set -e
+
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi
+
+# Same bookkeeping debhelper generates: the unit file is gone after a remove
+# but its enablement links are not, so mask it until a purge or a reinstall.
+if [ "$1" = "remove" ] && [ -x /usr/bin/deb-systemd-helper ]; then
+    deb-systemd-helper mask breezebot.service >/dev/null || true
+fi
+
+if [ "$1" = "purge" ]; then
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper purge breezebot.service >/dev/null || true
+        deb-systemd-helper unmask breezebot.service >/dev/null || true
+    fi
+    rm -rf /var/lib/breezebot
+    # adduser (which provides deluser) may already have been removed.
+    if getent passwd breezebot >/dev/null && command -v deluser >/dev/null; then
+        deluser --quiet --system breezebot || true
+    fi
+fi
+
+exit 0

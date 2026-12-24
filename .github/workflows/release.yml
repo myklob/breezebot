@@ -1,0 +1,254 @@
+name: Release
+
+# Push a tag such as v0.2.0 to build every download and publish them as a
+# GitHub release:
+#
+#   nightcool-<version>-py3-none-any.whl, nightcool-<version>.tar.gz
+#   BreezeBot-<version>-windows-x64.zip      PyInstaller   packaging/nightcool.spec
+#   BreezeBot-<version>-macos-arm64.dmg      Briefcase     packaging/macos/
+#   BreezeBot-<version>-x86_64.AppImage      PyInstaller + packaging/linux/
+#   breezebot_<version>_amd64.deb            PyInstaller + packaging/linux/
+#
+# Nothing is published unless the tag matches __version__ and every artifact
+# has been started and has served the app (packaging/smoke_test.py).
+# docs/INSTALL.md describes the artifacts from the user's side.
+
+on:
+  push:
+    tags: ["v*"]
+
+# Jobs get only what they ask for; `release` is the one that can write.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHON_VERSION: "3.13"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  version:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag must match __version__
+        id: version
+        run: |
+          version=$(sed -n "s/^__version__ *= *[\"']\([^\"']*\)[\"'].*/\1/p" src/nightcool/__init__.py)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match __version__ = \"$version\" in src/nightcool/__init__.py"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  python-dist:
+    name: Wheel and sdist
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Build
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Smoke test the wheel
+        # Proves the wheel carries the web app, not only the Python code.
+        run: |
+          python -m pip install "dist/nightcool-$VERSION-py3-none-any.whl"
+          python packaging/smoke_test.py --expect-version "$VERSION" breezebot-desktop
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-python
+          path: |
+            dist/nightcool-${{ env.VERSION }}-py3-none-any.whl
+            dist/nightcool-${{ env.VERSION }}.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows app
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the app and the build tools
+        run: python -m pip install . -r packaging/requirements-build.txt
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm packaging/nightcool.spec
+      - name: Smoke test
+        run: |
+          python packaging/smoke_test.py --expect-version "$VERSION" dist/BreezeBot/BreezeBot.exe
+          dist/BreezeBot/nightcool.exe --version
+      - name: Zip the folder
+        run: |
+          python -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', 'dist', 'BreezeBot')" \
+            "dist/BreezeBot-$VERSION-windows-x64"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/BreezeBot-${{ env.VERSION }}-windows-x64.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS app
+    needs: version
+    # Apple Silicon. The app is built for the runner's architecture only.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the build tools
+        run: python -m pip install -r packaging/macos/requirements-build.txt
+      - name: Build with Briefcase
+        env:
+          PYTHON: python
+        run: packaging/macos/build-app.sh
+      - name: Smoke test
+        run: |
+          python packaging/smoke_test.py --expect-version "$VERSION" \
+            packaging/macos/build/breezebot/macos/app/BreezeBot.app/Contents/MacOS/BreezeBot
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/BreezeBot-${{ env.VERSION }}-macos-*.dmg
+          if-no-files-found: error
+
+  linux:
+    name: Linux AppImage and .deb
+    needs: version
+    # The oldest image on offer, on purpose: the packages run on any system
+    # whose glibc is at least as new as the one they were built against.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the app and the build tools
+        run: python -m pip install . -r packaging/requirements-build.txt
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm packaging/nightcool.spec
+      - name: Smoke test the folder both packages are made from
+        run: python packaging/smoke_test.py --expect-version "$VERSION" dist/BreezeBot/breezebot-desktop
+      - name: Build the AppImage and the .deb
+        env:
+          BREEZEBOT_BUNDLE: dist/BreezeBot
+          PYTHON: python
+        run: |
+          packaging/linux/build-appimage.sh
+          packaging/linux/build-deb.sh
+      - name: Smoke test the AppImage
+        env:
+          # The runner has no FUSE to mount the image with.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          python packaging/smoke_test.py --expect-version "$VERSION" "dist/BreezeBot-$VERSION-x86_64.AppImage"
+          "dist/BreezeBot-$VERSION-x86_64.AppImage" --version
+      - name: Install the .deb and check its service
+        run: |
+          sudo apt-get install -y ./dist/breezebot_*_amd64.deb
+          nightcool --version
+          # Installing starts the service; this checks the copy it runs.
+          if ! python packaging/smoke_test.py --running --expect-version "$VERSION" ||
+             ! systemctl is-active --quiet breezebot.service; then
+            sudo journalctl --unit breezebot.service --no-pager
+            exit 1
+          fi
+          sudo apt-get purge -y breezebot
+          if getent passwd breezebot || [ -e /var/lib/breezebot ]; then
+            echo "::error::purging the package left the service user or its data behind"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: |
+            dist/BreezeBot-*.AppImage
+            dist/breezebot_*.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: [version, python-dist, windows, macos, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -- * > SHA256SUMS
+      - name: Create the release and attach the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          # 0.3.0rc1, 0.3.0b2, 0.3.0.dev1 and the like.
+          if [[ $VERSION =~ (a|b|rc|dev)[0-9]+ ]]; then
+            flags+=(--prerelease)
+          fi
+          # Safe to re-run: an existing release only gets its files replaced.
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+              --title "BreezeBot $VERSION" "${flags[@]}"
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
