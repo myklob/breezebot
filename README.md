@@ -1,207 +1,271 @@
-# NightCool
+# BreezeBot
 
-When the outdoor air is cooler than your house, free cooling is sitting
-right outside. NightCool watches the local weather forecast and tells you
-when to open the windows and when to close them so the house stays at the
-temperature you want — without running the AC.
+When the air outside is cooler than your house, free cooling is sitting
+right outside. BreezeBot watches the local forecast and tells you when to
+open the windows and when to close them, so the house reaches the
+temperature you want without running the air conditioner.
 
-Works as a phone app (installable Progressive Web App), a Windows desktop
-app, or a small service on a home server. Pick whichever path is easier.
+It sends one message when it's time to open up and one when it's time to
+close. The rest of the time it stays quiet.
+
+(The Python package and command are still called `nightcool`, the
+project's first name. `breezebot` works as a command too.)
 
 ## What it does
 
-1. Looks up the forecast for your address every 15 minutes.
-2. Compares the outdoor temperature to the indoor temperature and to your
-   target for the day.
-3. If opening windows would let the house reach (but not overshoot) your
-   target, sends you an OPEN notification.
-4. When outside warms back up, sends a CLOSE notification — except on
-   weekday mornings, when it assumes you'll close on the way out the door.
-5. Optionally warns you about rain, wind gusts, or wind from a specific
-   direction if you turn those alerts on.
+Every 15 minutes BreezeBot:
 
-That's the whole product.
+1. Gets the hourly forecast for your address from the National Weather
+   Service (free, no key, US only).
+2. Compares outdoor temperature with indoor temperature and with tonight's
+   target from your weekly schedule.
+3. Says **open** when outside is cool enough to help, **close** when it
+   stops helping (it warms up, the house reaches your comfort floor, you're
+   about to leave), and otherwise nothing.
+4. If you've switched them on, also checks humid air (dew point), air
+   quality, rain, wind gusts and wind direction before letting the outside
+   in.
 
-## Quickstart — Windows / Mac / Linux desktop
+## Three ways to run it
 
-Easiest path for a non-technical user. Coming in the next release: a
-single-file installer built from `packaging/nightcool.spec` (PyInstaller).
-Double-click `nightcool.exe`, it opens the PWA in your browser, runs in
-the background. Until that's published, use one of the paths below.
+| | Who it's for | Account |
+|---|---|---|
+| **Installer** (Windows, macOS, Linux) | You want it on your own computer and don't want to touch a terminal. See [docs/INSTALL.md](docs/INSTALL.md). | None |
+| **Python** (any computer, a Raspberry Pi, a small server) | You're comfortable with `pip`. Quickstart below. | None |
+| **Hosted** (Cloudflare Workers) | You want it on your phone with nothing running at home. Someone deploys it once ([docs/DEPLOY.md](docs/DEPLOY.md)); everyone else signs in with Google, Apple or an emailed link. | Yes |
 
-## Quickstart — Python (any OS)
+Running it yourself never needs an account or a cloud service.
+
+## Quickstart (Python)
+
+Needs Python 3.11 or newer.
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/myklob/breezebot
 cd breezebot
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 
-# Edit config.yaml — at minimum the address and the windows list.
-$EDITOR config.yaml
-
-# Tell it your current indoor temperature.
-nightcool set-indoor 72
-
-# Sanity check.
-nightcool check
-
-# Start the polling loop (decisions + notifications):
-nightcool daemon
-
-# In another terminal, start the web UI:
-nightcool serve --open-browser
-# → http://127.0.0.1:8765
+nightcool run --open-browser
 ```
 
-## Setting your daily schedule
+The app opens at <http://127.0.0.1:8765> and walks you through setup:
+address, a comfort preset, your week, notifications, and optional
+warnings. It takes about two minutes. Your settings are kept in
+`config.yaml` in the folder you ran the command from.
 
-Per day, give NightCool two things:
+Prefer the terminal? `nightcool init --address "1234 Main St, Denver CO"
+--preset energy_saver` writes that file for you first.
 
-- `target_f` — the temperature you'd like the house to be at.
-- Either a `leave_at` time (your typical departure) or `home_all_day: true`.
+Useful commands:
 
-If a CLOSE recommendation falls *before* your `leave_at` on a weekday,
-NightCool stays quiet on the assumption that you'll close on the way out.
-On `home_all_day` days, every CLOSE pings.
+```bash
+nightcool check          # what would it say right now? (sends nothing)
+nightcool forecast       # the hourly forecast as a table
+nightcool set-indoor 74  # tell it the indoor temperature
+nightcool test-notify    # send a test message
+nightcool presets        # list the comfort presets
+```
 
-You can edit the schedule three ways:
+`nightcool run` is everything in one process. `nightcool daemon` (polling
+only) and `nightcool serve` (app only) still exist if you want them
+separate, and `nightcool poll-once` suits cron.
 
-1. Open the web UI's **Weekly schedule** card and change values inline.
-2. `nightcool set-target weekdays 68` / `nightcool set-leave-time fri 16:30`.
-3. Edit `config.yaml` directly:
+### On a Raspberry Pi or home server
+
+Install the same way, then run it as a service with the unit file in
+[`deploy/systemd/`](deploy/systemd/). To reach the app from your phone, set
+`web.host: 0.0.0.0` in `config.yaml`. There is no login on a self-hosted
+copy, so only do that on a network you trust.
+
+## The app
+
+- **Dashboard.** One headline (*Open the windows*, *Close the windows*,
+  *Open at 10:00 PM*…), the reasons for it directly underneath, current
+  readings, and a 24-hour chart of what the house is expected to do.
+- **History.** Each time the advice changed, and how many nights the
+  windows did the air conditioner's job.
+- **Settings.** Address, comfort, weekly schedule, notifications,
+  warnings, windows.
+
+It installs to a phone's home screen like an app.
+
+## Settings
+
+Everything below can be changed in the app or in `config.yaml`. The app
+writes its changes back to the file, and edits to the file are picked up
+without a restart. [`config.example.yaml`](config.example.yaml) shows
+every setting.
+
+### Comfort presets
+
+`nightcool init --preset <name>`, or pick one in the app.
+
+| Preset | Night target | Close up below | Basis |
+|---|---|---|---|
+| `comfort_first` (default) | 72°F | 70°F | ASHRAE 55 comfort band, 70–74°F |
+| `energy_saver` | 68°F | 64°F | DOE's 68°F / 78°F setpoints: bank as much cool as possible |
+| `cool_sleeper` | 65°F | 62°F | For people who sleep cold |
+| `custom` | yours | yours | Set every number yourself |
+
+### Weekly schedule
+
+Each day has a target temperature and either a time you usually leave or
+"home all day". BreezeBot makes sure you're told to close up before you
+leave.
 
 ```yaml
 schedule:
   mon: { target_f: 68, leave_at: "07:30" }
-  tue: { target_f: 68, leave_at: "07:30" }
-  wed: { target_f: 68, leave_at: "07:30" }
-  thu: { target_f: 68, leave_at: "07:30" }
-  fri: { target_f: 68, leave_at: "16:30" }   # leave early on Fridays
+  fri: { target_f: 68, leave_at: "16:30" }
   sat: { target_f: 65, home_all_day: true }
-  sun: { target_f: 65, home_all_day: true }
 ```
-
-## Address-based setup
-
-You don't need lat/lon. Put your street address in `config.yaml` and
-NightCool will geocode it for you (US Census Geocoder — free, no API key,
-US only):
-
-```yaml
-location:
-  address: "1234 Main St, Denver CO 80218"
-  timezone: "America/Denver"
-```
-
-Or, in the web UI, type your address into the **Address** card and click
-Save. CLI equivalent:
 
 ```bash
-nightcool geocode "1234 Main St, Denver CO" --config config.yaml
+nightcool set-target weekdays 68
+nightcool set-leave-time fri 16:30
 ```
 
-(Outside the US, NWS doesn't cover you — drop in a different weather
-provider; that's a v2 task.)
+### Humid air and air quality
 
-## Comfort floor
-
-NightCool predicts how cold the house will get if the windows stay open,
-and uses that to shorten the close-by time. So if your floor is 60 °F and
-opening would let the house drop to 55 °F, it'll close earlier.
+Off until you set a number. These apply to the whole house.
 
 ```yaml
-comfort_floor:
-  min_indoor_f: 60.0
+gating:
+  max_dew_point_f: 60   # keep closed when the outdoor dew point is above this
+  max_aqi: 100          # keep closed when the US AQI is above this
 ```
 
-## Opt-in warnings
+A 70°F night sounds fine until the dew point is also 70°F: the air coming
+in is saturated, it feels like a swamp, and the damp stays in the house.
+A dew point of 60°F is comfortable, 65°F is sticky, 70°F is oppressive.
 
-By default, NightCool only thinks about temperature. The rest of the
-"what could go wrong with an open window" list is **off** unless you
-enable it:
+Air quality comes from the first of these that answers:
+
+| Provider | Key | Notes |
+|---|---|---|
+| [AirNow](https://docs.airnowapi.org/) | free key, `gating.airnow_api_key` | The EPA's official readings |
+| [PurpleAir](https://develop.purpleair.com/) | key, `gating.purpleair_api_key` | Neighbourhood sensors, with the EPA's correction applied; good during wildfire smoke |
+| Open-Meteo | none | Works with no setup; modelled rather than measured |
+
+With no keys BreezeBot uses Open-Meteo, so the air-quality check works out
+of the box.
+
+(`max_dew_point_f` used to live under `warnings`. Old config files that
+have it there still load.)
+
+### Warnings
+
+Also off by default. These are per window, so a sheltered window can stay
+open in rain that closes an exposed one.
 
 ```yaml
 warnings:
-  warn_on_rain: false            # Drop exposed windows when rain likely.
-  max_rain_chance_pct: 20.0
-  warn_on_gusts: false           # Skip 'unsecure' windows during gusty wind.
-  max_gust_mph: 18.0
-  bad_wind_sector_deg: null      # Set [lo, hi] to block wind from a direction.
-  max_dew_point_f: null          # Refuse open when outdoor dew point is too high.
+  warn_on_rain: true
+  max_rain_chance_pct: 20
+  warn_on_gusts: true
+  max_gust_mph: 18
+  bad_wind_sector_deg: [225, 315]   # wind from this arc: smoke, a highway, a grill
 ```
 
-`max_dew_point_f` is the muggy-air gate: a 65 °F night sounds great until
-the dew point is 70 °F and the air walking in is saturated. Common
-thresholds are 60 °F ("comfortable"), 65 °F ("noticeable"), and 70 °F
-("oppressive"). Leave `null` to disable.
+### Windows
 
-Use `bad_wind_sector_deg` for whatever bothers your house — neighbor's
-smoking, a busy road, a landfill, an allergen source. Mark individual
-windows with `on_bad_wind_sector: true` so only those windows get skipped.
+One entry is enough. List more if they differ:
 
-## Indoor temperature: where it comes from
+```yaml
+windows:
+  - { id: bedroom, name: "Bedroom", exposure: exposed, security: secure }
+  - { id: bath, name: "Bathroom", exposure: tiled, security: secure }
+  - { id: office, name: "Office", exposure: covered, security: unsecure }
+```
 
-Set `indoor_temp.source` in `config.yaml`:
+`exposure` is what rain does there (`exposed`, `covered` by an eave,
+`tiled` where it doesn't matter). `security: unsecure` means loose papers
+or light curtains that gusts would scatter. Set `on_bad_wind_sector: true`
+on the windows that face your bad wind direction and only those are
+skipped; set it on none and the whole house stays closed when the wind is
+wrong.
 
-- `manual` — entered via `nightcool set-indoor` or the web UI.
-- `sensor_file` — a separate process writes a float (°F) to a file.
-- `nest` — Google Smart Device Management API (Device Access project,
-  OAuth, refresh token).
-- `ble` — read the cache file maintained by a separate BLE reader.
+### Indoor temperature
 
-If the configured source fails (file missing, OAuth expired), NightCool
-falls back to the last manual value rather than crashing the daemon.
+BreezeBot needs to know how warm it is inside. `indoor_temp.source`:
 
-## Notifications
+- `manual`: you enter it in the app or with `nightcool set-indoor`.
+- `sensor_file`: another program writes a number (°F) to a file.
+- `nest`: a Nest thermostat through Google's Smart Device Management API.
+- `ble`: a Bluetooth thermometer, through a cache file its reader keeps.
 
-Pick one under `notifications.service`:
+If the source fails, BreezeBot falls back to the last manual value.
 
-- `console` — print to stdout. Useful for testing.
-- `web_push` — VAPID push to the installed PWA. Generate keys with
-  `nightcool web-push-keys`, paste the YAML block into `config.yaml`,
-  open the PWA, click **Enable push notifications**.
-- `ntfy` — ntfy.sh, no signup required.
-- `pushover` — needs both a user key and an app token.
+### Notifications
 
-## Savings dashboard
+Choose any number of channels:
 
-Every poll cycle is logged to `data_log.sqlite`. After a day or so of
-data, the web UI's **Savings** card shows a fitted α/β/γ thermal model
-and a rough kWh + dollar estimate of what overnight cooling has saved you
-in AC runtime.
+```yaml
+notifications:
+  services: [web_push, ntfy]
+  ntfy_topic: "breezebot-some-long-random-string"
+```
 
-The first few days the model will be noisy. Live with it for a couple of
-weeks before trusting the numbers.
+- `web_push`: browser notifications. Turn it on in the app; the keys are
+  made for you. Browsers only allow push on `https://` addresses and on
+  `localhost`, so a phone reaching a home server over plain `http://` can't
+  use it. Use `ntfy` there, or put the server behind HTTPS.
+- `ntfy`: the free [ntfy](https://ntfy.sh) app. No account.
+- `pushover`: needs a user key and an app token.
+- `email`: through a mail server you have an account on.
+- `console`: prints to the log. The default until you pick something.
 
-## Distribution paths (what works on which device)
+Suggestions to open are held during quiet hours (22:30 to 06:00 unless you
+change `prefs.quiet_hours_*`). Messages to close always come through.
 
-| Device                     | Path                                        |
-|----------------------------|---------------------------------------------|
-| iPhone / Android phone     | PWA (open the web URL, "Add to home screen") |
-| Windows desktop            | `nightcool.exe` built from `packaging/nightcool.spec` |
-| Mac laptop                 | Same spec; flip `console=False`, add a `BUNDLE` |
-| Linux                      | Same spec, or `pip install` + systemd       |
-| Raspberry Pi               | `pip install` + systemd (always-on home server) |
-| $5 VPS                     | `pip install` + systemd                     |
+## Savings
 
-The web UI is the same in every case — only the host process differs.
+Every reading is logged to a small local database. After about a day the
+dashboard shows a thermal model fitted to your house and a rough estimate
+of the air conditioning the open windows replaced. It's noisy for the
+first couple of weeks.
 
-## What this app does NOT do (yet)
+## What it doesn't do
 
-- Air quality (AQI / wildfire smoke)
-- Motorized window control
-- Per-window cross-ventilation scoring
-- Coverage outside the US (NWS only)
-- Window-confirmation telemetry ("did you actually open them?")
+- Forecasts outside the United States (the National Weather Service is the
+  only weather source).
+- Open or close anything itself. It tells you; you do it.
+- Know whether you actually opened the windows. It assumes you did what it
+  said.
+
+## How it's built
+
+```
+src/nightcool/engine.py      the decision: a pure function, no I/O
+src/nightcool/providers/     weather (NWS), air quality, indoor temperature, geocoding
+src/nightcool/notifiers/     web push, ntfy, Pushover, email, console
+src/nightcool/web/           the REST API (FastAPI) and the web app (static/)
+workers/                     the hosted backend: the same engine in TypeScript,
+                             an API Worker and a 15-minute cron Worker
+docs/API.md                  the REST contract both backends serve
+```
+
+The engine exists twice, in Python and in TypeScript. A shared set of 422
+recorded cases (`tests/fixtures/engine_corpus.json`) keeps them honest:
+both test suites run every case and must give the same answer.
+
+One known difference: the TypeScript engine treats the house's UTC offset
+as fixed for the span of one forecast, so in the hours around a
+daylight-saving change its leave-time arithmetic can be an hour off. The
+Python engine uses full time-zone rules.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest
+pytest                               # Python
+node --test "tests/web/*.test.mjs"   # web app logic
+cd workers && npm install && npm test && npm run typecheck   # hosted backend
 ```
 
-The core gate logic lives in `src/nightcool/engine.py` as a pure function
-— easy to test against real and fake forecasts. Walk around with a
-thermometer for a week before trusting the recommendations unattended.
+If you change the engine's behaviour, regenerate the shared cases with
+`python -m tests.corpus --write` and make the TypeScript port agree.
+
+The plan this work followed, and where each part stands, is in
+[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
