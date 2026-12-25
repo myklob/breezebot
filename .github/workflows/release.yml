@@ -12,17 +12,28 @@ name: Release
 # Nothing is published unless the tag matches __version__ and every artifact
 # has been started and has served the app (packaging/smoke_test.py).
 # docs/INSTALL.md describes the artifacts from the user's side.
+#
+# Pull requests that touch the packaging build and test everything too, and
+# so does starting the workflow by hand. Neither publishes: the downloads
+# are attached to the workflow run instead.
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "pyproject.toml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
 
 # Jobs get only what they ask for; `release` is the one that can write.
 permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer push to a pull request replaces the build; a release is never cut off.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -34,7 +45,7 @@ env:
 
 jobs:
   version:
-    name: Check the tag
+    name: Check the version
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -45,11 +56,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: The tag must match __version__
+      - name: Read __version__, which a release tag must match
         id: version
         run: |
           version=$(sed -n "s/^__version__ *= *[\"']\([^\"']*\)[\"'].*/\1/p" src/nightcool/__init__.py)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          if [ -z "$version" ]; then
+            echo "::error::Could not read __version__ from src/nightcool/__init__.py"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match __version__ = \"$version\" in src/nightcool/__init__.py"
             exit 1
           fi
@@ -218,6 +233,8 @@ jobs:
 
   release:
     name: Publish the release
+    # Only a pushed version tag publishes anything.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [version, python-dist, windows, macos, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10

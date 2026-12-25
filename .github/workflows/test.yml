@@ -20,3 +20,23 @@ jobs:
           python-version: '3.12'
       - run: pip install -e .[dev]
       - run: python -m pytest tests -q
+      # The recorded cases both engines are tested against must match the Python engine.
+      - run: python -m tests.corpus
+
+  web-and-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: workers/package-lock.json
+      - run: node --test "tests/web/*.test.mjs"
+      - run: npm ci
+        working-directory: workers
+      - run: npm run typecheck
+        working-directory: workers
+      - run: npm test
+        working-directory: workers
