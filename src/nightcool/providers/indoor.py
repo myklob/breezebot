@@ -1,9 +1,9 @@
 """Indoor temperature sources.
 
 Each source returns a single float (°F) — `current_temperature()` — or
-raises `SourceUnavailable` if the reading is missing/stale. The daemon
-chains sources in priority order and falls back to the manual value when
-none succeed.
+raises `SourceUnavailable` if the reading is missing, stale or not a
+temperature. `Runtime.indoor()` then falls back to an earlier reading, the
+last one entered by hand, or the default, and says so in the app.
 
 v1 ships working `manual` and `sensor_file` sources. The `nest` and `ble`
 sources are stubbed: they hold the config plumbing and document the
@@ -13,7 +13,9 @@ import time. Drop in the real implementation when you wire your house up.
 from __future__ import annotations
 
 import logging
+import time
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +33,13 @@ logger = logging.getLogger("nightcool.sources")
 SDM_BASE = "https://smartdevicemanagement.googleapis.com/v1"
 HTTP_TIMEOUT_S = 10.0
 
+# The same limits as for a temperature entered by hand. Also catches the
+# -999 some sensors report when they have no reading.
+PLAUSIBLE_F = (-50.0, 150.0)
+# Mention a sensor file this old. It may be fine: some readers only write
+# when the temperature changes.
+QUIET_FILE_HOURS = 2.0
+
 
 class SourceUnavailable(RuntimeError):
     """The source could not produce a current reading."""
@@ -38,6 +47,11 @@ class SourceUnavailable(RuntimeError):
 
 class IndoorTempSource(ABC):
     """A source of current indoor temperature (°F)."""
+
+    # Set by `current_temperature()`: when the reading was taken, if known,
+    # and anything about it the user should hear.
+    measured_at: datetime | None = None
+    concern: str | None = None
 
     @abstractmethod
     def current_temperature(self) -> float:
@@ -64,19 +78,60 @@ class SensorFileSource(IndoorTempSource):
     """A separate process writes a float (°F) to `path`; we read it.
 
     Pairs well with a tiny BLE reader script that polls a Govee H5075 or
-    similar and rewrites the file every minute.
+    similar and rewrites the file every minute. If that script dies the file
+    stays behind, so one older than `max_age_hours` isn't used (0: always
+    use it).
     """
 
-    def __init__(self, path: Path) -> None:
+    kind = "sensor file"
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_age_hours: float = 0.0,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
         self.path = Path(path)
+        self.max_age_hours = max_age_hours
+        self._wall_clock = wall_clock
 
     def current_temperature(self) -> float:
-        if not self.path.exists():
-            raise SourceUnavailable(f"sensor file missing: {self.path}")
+        self.concern = None
         try:
-            return float(self.path.read_text(encoding="utf-8").strip())
+            text = self.path.read_text(encoding="utf-8")
+            written = self.path.stat().st_mtime
+        except FileNotFoundError as e:
+            raise SourceUnavailable(f"{self.kind} missing: {self.path}") from e
+        except OSError as e:
+            raise SourceUnavailable(
+                f"{self.kind} {self.path} can't be read: {e.strerror or e}"
+            ) from e
         except ValueError as e:
-            raise SourceUnavailable(f"sensor file {self.path} did not contain a float") from e
+            raise SourceUnavailable(f"{self.kind} {self.path} did not contain a float") from e
+        try:
+            value = float(text.strip())
+        except ValueError as e:
+            raise SourceUnavailable(f"{self.kind} {self.path} did not contain a float") from e
+        if not PLAUSIBLE_F[0] < value < PLAUSIBLE_F[1]:    # False for "nan" too.
+            raise SourceUnavailable(f"{self.kind} {self.path} says {value:g}, which isn't a temperature")
+
+        self.measured_at = datetime.fromtimestamp(written, timezone.utc)
+        hours = (self._wall_clock() - written) / 3600
+        if self.max_age_hours and hours >= self.max_age_hours:
+            raise SourceUnavailable(
+                f"{self.kind} {self.path} was last written {_ago(hours)}; is its reader still running?"
+            )
+        if self.max_age_hours and hours >= QUIET_FILE_HOURS:
+            self.concern = (
+                f"The indoor {self.kind} was last written {_ago(hours)}. "
+                "Still using it, but check that its reader is running."
+            )
+        return value
+
+
+def _ago(hours: float) -> str:
+    return f"{hours:.0f} hours ago" if hours < 48 else f"{hours / 24:.0f} days ago"
 
 
 class NestSource(IndoorTempSource):
@@ -157,7 +212,7 @@ class NestSource(IndoorTempSource):
         return float(temp_c) * 9.0 / 5.0 + 32.0
 
 
-class BLESource(IndoorTempSource):
+class BLESource(SensorFileSource):
     """A BLE thermometer (Govee, SwitchBot, ThermoPro, Inkbird, …).
 
     v1 does not embed a Bluetooth stack. Instead, a tiny external reader —
@@ -174,19 +229,16 @@ class BLESource(IndoorTempSource):
     handle reconnect logic, OS permissions, and adapter quirks.
     """
 
-    def __init__(self, cfg: BLESensorConfig) -> None:
+    kind = "ble cache file"
+
+    def __init__(self, cfg: BLESensorConfig, **options: Any) -> None:
+        super().__init__(cfg.cache_file or Path(), **options)
         self.cfg = cfg
 
     def current_temperature(self) -> float:
         if not self.cfg.cache_file:
             raise SourceUnavailable("ble cache_file not configured")
-        path = Path(self.cfg.cache_file)
-        if not path.exists():
-            raise SourceUnavailable(f"ble cache file missing: {path}")
-        try:
-            return float(path.read_text(encoding="utf-8").strip())
-        except ValueError as e:
-            raise SourceUnavailable(f"ble cache file {path} not a float") from e
+        return super().current_temperature()
 
 
 def make_source(
@@ -197,7 +249,7 @@ def make_source(
     if cfg.source == IndoorSourceKind.SENSOR_FILE:
         if not cfg.sensor_file_path:
             raise ValueError("indoor_temp.sensor_file_path required for source=sensor_file")
-        return SensorFileSource(cfg.sensor_file_path)
+        return SensorFileSource(cfg.sensor_file_path, max_age_hours=cfg.max_age_hours)
     if cfg.source == IndoorSourceKind.NEST:
         if not cfg.nest:
             raise ValueError("indoor_temp.nest section required for source=nest")
@@ -205,7 +257,7 @@ def make_source(
     if cfg.source == IndoorSourceKind.BLE:
         if not cfg.ble:
             raise ValueError("indoor_temp.ble section required for source=ble")
-        return BLESource(cfg.ble)
+        return BLESource(cfg.ble, max_age_hours=cfg.max_age_hours)
     return ManualSource(manual_reader, cfg.manual_default_f)
 
 

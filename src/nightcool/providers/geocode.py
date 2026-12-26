@@ -46,6 +46,11 @@ def geocode(address: str, *, client: httpx.Client | None = None) -> GeocodeResul
         r = c.get(CENSUS_URL, params=params)
         r.raise_for_status()
         data = r.json()
+    except httpx.HTTPStatusError as e:
+        # Its own message quotes the request, address and all.
+        raise GeocodeError(
+            f"Census Geocoder request failed: it returned HTTP {e.response.status_code}"
+        ) from None
     except (httpx.HTTPError, ValueError) as e:
         # ValueError: a 200 whose body isn't JSON (an error page, a captive portal).
         raise GeocodeError(f"Census Geocoder request failed: {e}") from e

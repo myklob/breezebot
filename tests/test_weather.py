@@ -598,6 +598,7 @@ def test_metadata_is_unknown_until_resolved_then_json_friendly():
         "forecast_hourly": HOURLY_URL,
         "grid_data": GRID_URL,
         "timezone": "America/Denver",
+        "resolved_at": EVENING.isoformat(),
     }
 
 
@@ -817,3 +818,85 @@ def test_a_failure_with_nothing_in_memory_is_a_failure():
     cached, _, _ = _cached(inner)
     with pytest.raises(WeatherError):
         cached.hourly_forecast()
+
+
+# ---- when the weather service redraws its grid ----------------------------------------------
+
+NEW_HOURLY_URL = HOURLY_URL.replace("/gridpoints/", "/gridpoints/NEW-")
+GONE = httpx.Response(404, json={"detail": "Not Found"})
+
+
+def _moved(nws: FakeNws) -> FakeNws:
+    """The house's grid cell now has another address; the old one is gone."""
+    nws.points_props = {**nws.points_props, "forecastHourly": NEW_HOURLY_URL}
+    answer = nws.__call__
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == HOURLY_URL:
+            nws.requests.append(request)
+            return GONE
+        return answer(request)
+
+    nws.answer = handler        # type: ignore[attr-defined]
+    return nws
+
+
+def _saved(**changes: Any) -> dict[str, Any]:
+    return {"forecast_hourly": HOURLY_URL, "grid_data": GRID_URL, "timezone": "America/Denver",
+            "resolved_at": (EVENING - timedelta(days=1)).isoformat(), **changes}
+
+
+def test_a_forecast_address_that_is_gone_is_looked_up_again():
+    nws = _moved(FakeNws())
+    provider = NWSProvider(
+        39.74, -104.99, client=mock_client(nws.answer), clock=Clock(EVENING), metadata=_saved()
+    )
+    assert provider.hourly_forecast(hours=3)
+    assert nws.kinds() == ["hourly", "points", "hourly"]
+    assert provider.metadata["forecast_hourly"] == NEW_HOURLY_URL
+    provider.hourly_forecast(hours=3)
+    assert nws.kinds()[3:] == ["hourly"]
+
+
+def test_a_forecast_that_is_gone_everywhere_is_an_error_and_not_a_loop():
+    nws = FakeNws()
+    nws.script("hourly", GONE)
+    provider = nws.provider(metadata=_saved())
+    with pytest.raises(WeatherError, match="HTTP 404"):
+        provider.hourly_forecast()
+    assert nws.kinds() == ["hourly", "points"]
+
+
+@pytest.mark.parametrize("status", [500, 503, 429])
+def test_other_failures_do_not_cost_a_lookup(status):
+    nws = FakeNws()
+    nws.script("hourly", httpx.Response(status, json={}))
+    with pytest.raises(WeatherError):
+        nws.provider(metadata=_saved()).hourly_forecast()
+    assert "points" not in nws.kinds()
+
+
+@pytest.mark.parametrize("saved", [
+    _saved(resolved_at=(EVENING - timedelta(days=8)).isoformat()),
+    {k: v for k, v in _saved().items() if k != "resolved_at"},      # From an earlier version.
+    _saved(resolved_at="last Tuesday"),
+], ids=["a week old", "undated", "garbled"])
+def test_the_grid_cell_is_looked_up_again_now_and_then(saved):
+    nws = FakeNws()
+    provider = nws.provider(metadata=saved)
+    provider.hourly_forecast()
+    provider.hourly_forecast()
+    assert nws.kinds() == ["points", "hourly", "hourly"]
+
+    # And if that lookup fails, the old one will do.
+    nws = FakeNws()
+    nws.script("points", httpx.Response(503, json={}))
+    assert nws.provider(metadata=saved).hourly_forecast()
+
+
+def test_errors_about_the_lookup_leave_out_where_the_house_is():
+    nws = FakeNws()
+    nws.script("points", httpx.Response(503, json={}))
+    with pytest.raises(WeatherError) as excinfo:
+        nws.provider().hourly_forecast()
+    assert "HTTP 503" in str(excinfo.value) and "39.74" not in str(excinfo.value)

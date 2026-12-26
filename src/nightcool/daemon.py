@@ -25,6 +25,7 @@ from .engine import (
     news_in,
     windows_open_now,
 )
+from .files import hand_over
 from .notifiers import Notifier
 from .runtime import Runtime, SetupRequired, Snapshot
 from .thermal import Observation, connect, log_observation
@@ -49,6 +50,7 @@ def run_once(
 
 
 def _run_once(rt: Runtime, notifier: Notifier | None) -> Decision:
+    rt.save_unsaved()
     try:
         snap = rt.snapshot()
     except SetupRequired as e:
@@ -56,7 +58,7 @@ def _run_once(rt: Runtime, notifier: Notifier | None) -> Decision:
         return Decision("wait_until", [], None, None, str(e), cause="setup_required")
 
     for problem in snap.problems:
-        logger.warning("%s: %s", problem.source, problem.message)
+        logger.warning("%s: %s", problem.source, rt.for_log(problem.message))
 
     cfg = rt.cfg
     decision = snap.decision
@@ -99,8 +101,11 @@ def _log_poll(rt: Runtime, snap: Snapshot, title: str, sent: bool, state: Window
     try:
         path = rt.data_log_path
         path.parent.mkdir(parents=True, exist_ok=True)
+        is_new = not path.exists()
         conn = connect(path)
         try:
+            if is_new:
+                hand_over(path)
             log_observation(
                 conn,
                 Observation(

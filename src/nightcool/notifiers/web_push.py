@@ -6,9 +6,10 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from ..config import WebPushConfig
-from .base import NotificationError, Notifier
+from .base import HTTP_TIMEOUT_S, NotificationError, Notifier
 
 
 logger = logging.getLogger("nightcool.notifier")
@@ -113,16 +114,29 @@ class WebPushNotifier(Notifier):
                     vapid_claims={"sub": self.cfg.vapid_subject},
                     ttl=PUSH_TTL_S,
                     headers={"Urgency": "high"},
+                    # Without this a push service that stops answering stops
+                    # the poll loop too, for every channel.
+                    timeout=HTTP_TIMEOUT_S,
                 )
                 delivered += 1
             except WebPushException as e:
                 status = getattr(e.response, "status_code", None)
                 if status in (404, 410) and self._pruner is not None and endpoint:
-                    logger.info("Pruning gone subscription %s", endpoint)
+                    logger.info("Pruning a subscription that is gone from %s", _host(endpoint))
                     self._pruner(endpoint)
                 else:
-                    logger.warning("web push failed for %s: %s", endpoint, e)
+                    logger.warning("web push failed for %s: %s", _host(endpoint), e)
             except Exception as e:  # noqa: BLE001 — one bad subscription must not stop the rest.
-                logger.warning("web push failed for %s: %s", endpoint, e)
+                logger.warning("web push failed for %s: %s", _host(endpoint), _reason(e, endpoint))
         if not delivered:
             raise NotificationError("web push could not be delivered to any subscribed browser")
+
+
+def _host(endpoint: Any) -> str:
+    """The push service. The rest of the address belongs to one browser."""
+    return urlsplit(str(endpoint)).hostname or "an unusable address"
+
+
+def _reason(e: Exception, endpoint: Any) -> str:
+    path = urlsplit(str(endpoint)).path
+    return str(e).replace(path, "/…") if len(path) > 1 else str(e)

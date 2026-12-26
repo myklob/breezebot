@@ -16,6 +16,10 @@ are °F, wind is mph. Errors are `{"detail": "<human-readable message>"}` with
 a 4xx/5xx status; the hosted backend also adds a stable `"error"` code on
 auth errors.
 
+The self-hosted backend has no login, so it answers `403` to requests for a
+host name it doesn't know (see `web.allowed_hosts` in `config.example.yaml`)
+and to state-changing requests from another origin that aren't JSON.
+
 The hosted Worker also answers every `/api/...` path without the `/api`
 prefix (`/status`, `/preferences`, `/history`), matching the original plan.
 
@@ -88,6 +92,12 @@ service can't be reached; `problems` says why and `decision` is a
 and the house is at its comfort floor, `decision` is still a `close`, since
 that needs no forecast. When a refresh fails, the last forecast is used for a
 few hours before it comes to that.
+
+Other `problems` don't stop the advice. Their `source` is `weather`,
+`location`, `air_quality`, or on the self-hosted backend also `indoor` (the
+sensor can't be read, and `indoor.source` is `fallback` once a hand-entered
+or default temperature is used instead), `config` (a mistake in
+`config.yaml`) or `storage` (nothing can be written).
 
 `indoor.temperature_f` is the reading itself. A typed-in reading is only true
 when it is typed, so BreezeBot works out where the house has probably got to
@@ -164,7 +174,9 @@ A partial document. Only the sections you send change, and within a section
 only the keys you send — except `windows`, which replaces the list, and
 `location`, where sending an `address` or coordinates replaces the place
 outright. Returns the full updated document. `422` with a readable
-`detail` if anything doesn't validate; nothing is saved in that case.
+`detail` if anything doesn't validate; nothing is saved in that case. The
+self-hosted backend answers `409` while `config.yaml` has a mistake in it,
+rather than write over an edit someone is still making.
 
 - `{"preset": "cool_sleeper"}` applies that preset's target, comfort floor
   and outdoor minimum. Editing those by hand afterwards flips `preset` to
@@ -240,7 +252,7 @@ hosted backend always returns `{"model": null, "reason": "hosted"}`.
 | `GET /api/push/public-key` | — | `{"public_key": "B…"}`, or `404` if web push isn't set up |
 | `POST /api/push/subscribe` | a browser `PushSubscription` (`endpoint`, `keys.p256dh`, `keys.auth`) | `{"ok": true, "added": true, "total": 1}` |
 | `POST /api/push/unsubscribe` | `{"endpoint": "…"}` | `{"ok": true, "removed": true}` |
-| `POST /api/notifications/test` | — | `{"ok": true, "services": […]}`, or `502` with the channel's error |
+| `POST /api/notifications/test` | — | `{"ok": true, "services": […]}`: the channels that took it. If some didn't, `problems` lists why. `502` if none did |
 
 Push payloads are JSON: `{"title": "…", "body": "…"}`, optionally with
 `"tag"` (messages with the same tag replace each other; default

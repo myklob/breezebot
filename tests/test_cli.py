@@ -266,6 +266,15 @@ def test_set_target_for_every_day(existing_config):
     assert {getattr(schedule, day).target_f for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")} == {70.5}
 
 
+def test_set_target_for_the_weekdays(existing_config):
+    """As the README shows it."""
+    result = invoke("set-target", "weekdays", "68", "--config", existing_config)
+    assert result.exit_code == 0
+    schedule = load_config(existing_config).schedule
+    assert [getattr(schedule, d).target_f for d in ("mon", "tue", "wed", "thu", "fri")] == [68.0] * 5
+    assert schedule.sat.target_f == schedule.sun.target_f == 65.0
+
+
 def test_set_target_uses_config_yaml_in_the_working_directory(tmp_path):
     save_config(tmp_path / "config.yaml", make_config())
     assert invoke("set-target", "sun", "66").exit_code == 0
@@ -772,6 +781,21 @@ def test_test_notify_reports_a_channel_that_is_down(config_path, state_path, fak
     result = invoke("test-notify", "--config", config_path, "--state", state_path)
 
     assert_fails_cleanly(result, "Could not send", "500")
+
+
+def test_test_notify_names_the_channel_that_failed_next_to_one_that_worked(
+    config_path, state_path, fake_http
+):
+    save_config(config_path, make_config(notifications=NotificationConfig(
+        services=["ntfy", "pushover"], ntfy_topic="my-windows",
+        pushover_user_key="u", pushover_app_token="a",
+    )))
+    fake_http.handler = lambda request: httpx.Response(200 if request.url.host == "ntfy.sh" else 400)
+
+    result = invoke("test-notify", "--config", config_path, "--state", state_path)
+
+    assert "Sent via ntfy." in result.output
+    assert_fails_cleanly(result, "pushover", "400")
 
 
 # ---- geocode ------------------------------------------------------------------------------------

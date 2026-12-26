@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -619,6 +620,7 @@ def test_first_snapshot_resolves_the_gridpoint_and_remembers_it(nws, state_path,
             "forecast_hourly": HOURLY_URL,
             "grid_data": GRID_URL,
             "timezone": "America/Denver",
+            "resolved_at": ANY,
         },
     }
 
@@ -773,3 +775,140 @@ def test_serving_an_older_forecast_is_reported(make_runtime, clock):
     assert snap.forecast and snap.decision.action == "open"
     assert [p.source for p in snap.problems] == ["weather"]
     assert "Using the last forecast" in snap.problems[0].message
+
+
+# ---- a sensor that stops working ------------------------------------------------------------
+
+
+@pytest.fixture
+def sensor(tmp_path, make_runtime, clock):
+    path = tmp_path / "indoor.txt"
+    rt = make_runtime(make_config(indoor_temp=IndoorTempConfig(
+        source="sensor_file", sensor_file_path=path, manual_default_f=68.0
+    )))
+    return rt, path
+
+
+def test_a_sensor_reading_comes_with_its_own_time(sensor, state_path):
+    rt, path = sensor
+    write_state(state_path, {"indoor_temp_f": 77.0, "indoor_temp_time": "2024-06-01T08:00:00-06:00"})
+    path.write_text("78", encoding="utf-8")
+    snap = rt.snapshot()
+    assert (snap.indoor_f, snap.indoor_source, snap.problems) == (78.0, "SensorFileSource", [])
+    assert datetime.fromisoformat(snap.indoor_updated_at).timestamp() == pytest.approx(
+        path.stat().st_mtime, abs=0.001
+    )
+
+
+def test_one_missed_reading_does_not_look_like_a_change_of_temperature(sensor, clock):
+    rt, path = sensor
+    path.write_text("78", encoding="utf-8")
+    rt.snapshot()
+    path.unlink()
+
+    clock.advance(minutes=15)
+    snap = rt.snapshot()
+    assert (snap.indoor_f, snap.indoor_source) == (78.0, "SensorFileSource")
+    assert [p.source for p in snap.problems] == ["indoor"]
+    assert "Using the last reading, 78.0°F" in snap.problems[0].message
+
+    clock.advance(hours=1)      # Now it's more than a hiccup.
+    assert rt.snapshot().indoor_f == 68.0
+
+
+def test_without_its_sensor_the_house_goes_by_the_last_reading_typed_in(sensor, state_path):
+    rt, _ = sensor
+    snap = rt.snapshot()
+    assert (snap.indoor_f, snap.indoor_source, snap.indoor_updated_at) == (68.0, "fallback", None)
+    assert "Using the default, 68.0°F" in snap.problems[0].message
+
+    typed_at = "2024-06-15T18:00:00-06:00"
+    write_state(state_path, {"indoor_temp_f": 77.0, "indoor_temp_time": typed_at})
+    snap = rt.snapshot()
+    assert (snap.indoor_f, snap.indoor_source, snap.indoor_updated_at) == (77.0, "fallback", typed_at)
+    assert "entered by hand, 77.0°F" in snap.problems[0].message
+
+
+def test_a_sensor_with_a_setting_missing_is_a_problem_and_not_a_crash(make_runtime):
+    rt = make_runtime(make_config(indoor_temp=IndoorTempConfig(source="nest")))
+    snap = rt.snapshot()
+    assert snap.indoor_source == "fallback"
+    assert "nest section required" in snap.problems[0].message
+
+
+def test_an_old_reading_is_still_used_but_mentioned(sensor):
+    rt, path = sensor
+    path.write_text("78", encoding="utf-8")
+    three_hours_ago = time.time() - 3 * 3600
+    os.utime(path, (three_hours_ago, three_hours_ago))
+    snap = rt.snapshot()
+    assert snap.indoor_f == 78.0
+    assert "last written 3 hours ago" in snap.problems[0].message
+
+
+# ---- a disk that is full or read-only ----------------------------------------------------------
+
+
+@pytest.fixture
+def disk(monkeypatch):
+    """`disk.full = True` makes every write to state.json fail."""
+    import nightcool.state as state_module
+
+    real = state_module.write_atomically
+
+    class Disk:
+        full = False
+
+    def write(path, text):
+        if Disk.full:
+            raise OSError(28, "No space left on device")
+        real(path, text)
+
+    monkeypatch.setattr(state_module, "write_atomically", write)
+    return Disk
+
+
+def test_what_cannot_be_written_is_remembered_until_it_can(make_runtime, state_path, clock, disk):
+    rt = make_runtime()
+    write_state(state_path, {"indoor_temp_f": 76.0})
+    told = WindowState("open", clock.now, ("bedroom",))
+    disk.full = True
+    rt.save_window_state(told)
+
+    assert rt.window_state() == told
+    problems = rt.snapshot().problems
+    assert [p.source for p in problems] == ["storage"]
+    assert "No space left on device" in problems[0].message
+    assert read_state(state_path) == {"indoor_temp_f": 76.0}
+
+    disk.full = False
+    update_state(state_path, lambda st: st.__setitem__("indoor_temp_f", 74.0))
+    rt.save_unsaved()
+    assert rt.snapshot().problems == []
+    assert window_state_from(read_state(state_path), rt.cfg) == told
+    assert read_state(state_path)["indoor_temp_f"] == 74.0       # Nobody else's change is lost.
+
+
+def test_lookups_work_without_a_disk_to_remember_them_on(nws, state_path, far_clock, disk):
+    disk.full = True
+    geocoder = CountingGeocoder(GeocodeResult(39.74, -104.99, "1 MAIN ST"))
+    rt = live_runtime(
+        make_config(location=Location(address=ADDRESS)), state_path, far_clock, geocoder=geocoder
+    )
+    assert rt.snapshot().decision.action == "open"
+    assert rt.snapshot().timezone == "America/Denver"
+    assert geocoder.addresses == [ADDRESS]       # Not once per use.
+
+
+def test_one_unfinished_channel_does_not_silence_the_others(make_runtime, fake_http):
+    fake_http.handler = lambda request: httpx.Response(200)
+    rt = make_runtime(make_config(
+        notifications=NotificationConfig(services=["email", "ntfy"], ntfy_topic="t")
+    ))
+    rt.notifier().send("Open the windows", "Cool air.")
+    assert [r.url.path for r in fake_http.requests] == ["/t"]
+
+
+def test_the_address_stays_out_of_the_log(make_runtime):
+    rt = make_runtime(make_config(location=Location(address=ADDRESS)))
+    assert rt.for_log(f"No match for address: {ADDRESS!r}") == "No match for address: '(your address)'"

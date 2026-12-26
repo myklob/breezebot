@@ -24,7 +24,8 @@ The endpoints the first version of the app used (/api/state, /api/forecast,
 /api/unsubscribe) are still here and behave as before.
 
 There are no accounts: whoever can reach the port can use the app. It
-binds to loopback unless `web.host` says otherwise.
+binds to loopback unless `web.host` says otherwise. `guard.py` keeps other
+websites from using it through the visitor's browser.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ from ..config import (
     WEEKDAY_KEYS,
     AppConfig,
     ComfortFloor,
+    ConfigFileError,
     ConfigStore,
     DailySchedule,
     DaySchedule,
@@ -56,6 +58,7 @@ from ..config import (
     WarningPrefs,
     WebPushConfig,
     Window,
+    describe_validation_error,
 )
 from ..engine import (
     Decision,
@@ -65,7 +68,7 @@ from ..engine import (
     recent_close_cause,
     windows_open_now,
 )
-from ..notifiers import generate_vapid_keys, make_notifier
+from ..notifiers import generate_vapid_keys, make_notifier, send_to_each
 from ..presets import PRESETS, apply_preset, matching_preset
 from ..providers.aqi import AqiProvider, aqi_category
 from ..providers.geocode import GeocodeError, geocode as do_geocode
@@ -79,6 +82,7 @@ from ..state import (
     update_state,
 )
 from ..thermal import Observation, connect, estimate_savings, fit_model, load_observations
+from .guard import Guard
 
 
 logger = logging.getLogger("nightcool.web")
@@ -353,6 +357,16 @@ def count_open_events(observations: list[Observation]) -> int:
 # ---- the app -------------------------------------------------------------------
 
 
+class _AppFiles(StaticFiles):
+    """The web app's files, which the browser must check for a newer version
+    of. Left to itself it keeps running last month's app after an upgrade."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def create_app(
     cfg: AppConfig | ConfigStore | Runtime,
     state_path: Path | None = None,
@@ -384,6 +398,15 @@ def create_app(
             allow_methods=["GET", "POST", "PUT", "DELETE"],
             allow_headers=["Content-Type"],
         )
+    app.add_middleware(Guard, web=lambda: rt.cfg.web)
+
+    @app.exception_handler(OSError)
+    def could_not_save(request: Request, e: OSError) -> JSONResponse:
+        """A full disk, or files that belong to somebody else."""
+        logger.error("%s %s failed: %s", request.method, request.url.path, e)
+        return JSONResponse(
+            {"detail": f"BreezeBot can't read or write its own files: {e.strerror or e}."}, 500
+        )
 
     def save(mutate: Any) -> None:
         """Apply a config change and write it to config.yaml."""
@@ -392,9 +415,9 @@ def create_app(
         try:
             rt.store.update(mutate)
         except ValidationError as e:
-            first = e.errors()[0]
-            where = ".".join(str(p) for p in first.get("loc", ()))
-            raise HTTPException(422, f"{where}: {first.get('msg')}" if where else first.get("msg"))
+            raise HTTPException(422, describe_validation_error(e))
+        except ConfigFileError as e:
+            raise HTTPException(409, str(e))
         except KeyError as e:
             raise HTTPException(422, str(e.args[0]) if e.args else "unknown key")
         except ValueError as e:
@@ -616,13 +639,12 @@ def create_app(
 
     @app.post("/api/notifications/test")
     def post_test_notification() -> dict[str, Any]:
-        try:
-            rt.notifier().send(
-                "BreezeBot test", "If you can read this, notifications are working."
-            )
-        except Exception as e:  # noqa: BLE001 — report whatever the channel said.
-            raise HTTPException(502, f"Could not send: {e}")
-        return {"ok": True, "services": list(rt.cfg.notifications.services)}
+        delivered, problems = send_to_each(
+            rt.notifier(), "BreezeBot test", "If you can read this, notifications are working."
+        )
+        if not delivered:
+            raise HTTPException(502, f"Could not send: {'; '.join(problems)}")
+        return {"ok": True, "services": delivered, **({"problems": problems} if problems else {})}
 
     @app.post("/api/quit")
     def post_quit(request: Request) -> dict[str, Any]:
@@ -782,7 +804,10 @@ def create_app(
                 timezone=cfg.location.timezone if cfg.location else None,
             )
 
-        rt.store.update(relocate, persist=rt.store.can_persist)
+        if rt.store.can_persist:
+            save(relocate)
+        else:
+            rt.store.update(relocate, persist=False)
         # Clear the cache so the next poll re-resolves.
         update_state(rt.state_path, lambda st: st.pop("location_cache", None))
         return {
@@ -824,8 +849,8 @@ def create_app(
             )
 
         # Old bookmarks and installed copies of the first app asked for /static/*.
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-        app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="app")
+        app.mount("/static", _AppFiles(directory=str(STATIC_DIR)), name="static")
+        app.mount("/", _AppFiles(directory=str(STATIC_DIR), html=True), name="app")
 
     return app
 

@@ -118,7 +118,7 @@ def test_ble_source_whose_reader_has_not_written_yet_is_unavailable(tmp_path):
 def test_ble_source_with_garbage_in_the_cache_is_unavailable(tmp_path):
     path = tmp_path / "ble.txt"
     path.write_text("--.-", encoding="utf-8")
-    with pytest.raises(SourceUnavailable, match="not a float"):
+    with pytest.raises(SourceUnavailable, match="ble cache file .* did not contain a float"):
         BLESource(BLESensorConfig(mac="aa:bb", cache_file=path)).current_temperature()
 
 
@@ -337,3 +337,57 @@ def test_old_import_path_is_the_same_sources():
     for name in ("BLESource", "IndoorTempSource", "ManualSource", "NestSource", "SensorFileSource",
                  "SourceUnavailable", "make_source", "read_indoor_with_fallback"):
         assert getattr(old, name) is getattr(new, name)
+
+
+# ---- sensors that fail quietly -------------------------------------------------------------
+
+
+def _sensor(kind: str, path, **options):
+    if kind == "file":
+        return SensorFileSource(path, **options)
+    return BLESource(BLESensorConfig(mac="aa:bb", cache_file=path), **options)
+
+
+@pytest.mark.parametrize("kind", ["file", "ble"])
+@pytest.mark.parametrize("text", ["nan", "inf", "-inf", "-999", "1e9"])
+def test_a_number_that_is_no_temperature_is_unavailable(tmp_path, kind, text):
+    path = tmp_path / "temp.txt"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(SourceUnavailable, match="isn't a temperature"):
+        _sensor(kind, path).current_temperature()
+
+
+@pytest.mark.parametrize("kind", ["file", "ble"])
+def test_a_path_that_cannot_be_read_is_unavailable(tmp_path, kind):
+    with pytest.raises(SourceUnavailable, match="can't be read"):
+        _sensor(kind, tmp_path).current_temperature()       # A folder.
+
+
+@pytest.mark.parametrize("kind", ["file", "ble"])
+def test_a_reading_goes_out_of_date_when_nobody_writes_it(tmp_path, kind):
+    path = tmp_path / "temp.txt"
+    path.write_text("78", encoding="utf-8")
+    written = path.stat().st_mtime
+
+    def reading_after(hours: float, max_age_hours: float = 12):
+        source = _sensor(
+            kind, path, max_age_hours=max_age_hours, wall_clock=lambda: written + hours * 3600
+        )
+        return source.current_temperature(), source.concern
+
+    assert reading_after(1) == (78.0, None)
+    temperature, concern = reading_after(3)      # Perhaps it only writes changes.
+    assert temperature == 78.0 and "last written 3 hours ago" in concern
+    with pytest.raises(SourceUnavailable, match="last written 13 hours ago"):
+        reading_after(13)
+    with pytest.raises(SourceUnavailable, match="21 days ago"):
+        reading_after(21 * 24)
+    assert reading_after(21 * 24, max_age_hours=0) == (78.0, None)      # 0: never too old.
+
+
+def test_a_reading_says_when_it_was_taken(tmp_path):
+    path = tmp_path / "temp.txt"
+    path.write_text("78", encoding="utf-8")
+    source = SensorFileSource(path)
+    source.current_temperature()
+    assert source.measured_at.timestamp() == pytest.approx(path.stat().st_mtime, abs=0.001)

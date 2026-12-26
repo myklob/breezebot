@@ -364,7 +364,19 @@ the computer BreezeBot runs on, and do not work on a phone that opened
   (free app, no account), Pushover or email, all set up in the app's
   settings; or
 - put BreezeBot behind HTTPS, with a reverse proxy that has a certificate
-  your phone trusts, and open that `https://` address on the phone.
+  your phone trusts, and open that `https://` address on the phone. Tell
+  BreezeBot the name you use:
+
+  ```yaml
+  web:
+    allowed_hosts: ["breezebot.example.com"]
+  ```
+
+**Which names it answers to.** So that a website you visit can't reach
+BreezeBot through your browser, it only answers to IP addresses,
+`localhost`, the computer's own name, names without a dot, and names ending
+in `.local`, `.lan`, `.internal` or `.home.arpa`. Any other name gets a
+message saying what to add to `web.allowed_hosts`. No restart is needed.
 
 ## Checking a download
 
