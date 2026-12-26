@@ -19,6 +19,9 @@ from ..engine import HourlyForecast
 
 
 NWS_BASE = "https://api.weather.gov"
+# How long to keep a looked-up grid cell. NWS now and then redraws its grid,
+# and the old address may go on answering, for somewhere else.
+GRID_MAX_AGE = timedelta(days=7)
 HTTP_TIMEOUT_S = 10.0
 HTTP_MAX_ATTEMPTS = 2  # One try plus one retry.
 # NWS only resolves points to 4 decimal places; more than that earns a 301.
@@ -40,6 +43,10 @@ _DURATION_RE = re.compile(
 
 class WeatherError(RuntimeError):
     """The forecast could not be fetched or understood."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status    # The HTTP status, when that was the trouble.
 
 
 def parse_wind_speed_mph(s: str | None) -> float:
@@ -124,8 +131,9 @@ class NWSProvider(WeatherProvider):
     NWS requires a two-step lookup: first resolve the gridpoint from
     lat/lon, then fetch the hourly forecast. That first step also tells us
     the location's time zone. Pass the `metadata` from an earlier instance
-    (it's JSON-friendly) to skip the lookup. NWS asks API consumers to send
-    a descriptive User-Agent header.
+    (it's JSON-friendly) to skip the lookup; it is looked up again once a
+    week, or when the forecast it points to is gone. NWS asks API consumers
+    to send a descriptive User-Agent header.
 
     The hourly forecast carries sustained wind but no gusts; set
     `include_gusts=True` to pull them from the raw grid data (one more
@@ -171,14 +179,18 @@ class NWSProvider(WeatherProvider):
                     last_exc = e
                     continue
                 if r.status_code >= 500:
-                    last_exc = WeatherError(f"NWS returned HTTP {r.status_code} for {url}")
+                    last_exc = WeatherError(
+                        f"NWS returned HTTP {r.status_code} for {_what(url)}", status=r.status_code
+                    )
                     continue
                 if r.status_code >= 400:
-                    raise WeatherError(_describe_nws_error(r, url))
+                    raise WeatherError(_describe_nws_error(r, url), status=r.status_code)
                 try:
                     return r.json()
                 except ValueError as e:
-                    raise WeatherError(f"NWS returned something that isn't JSON for {url}") from e
+                    raise WeatherError(
+                        f"NWS returned something that isn't JSON for {_what(url)}"
+                    ) from e
         finally:
             if own_client:
                 client.close()
@@ -187,18 +199,34 @@ class NWSProvider(WeatherProvider):
         raise WeatherError(f"Could not reach the National Weather Service: {last_exc}") from last_exc
 
     def _resolve(self) -> dict[str, Any]:
-        if self._metadata is not None:
-            return self._metadata
+        if self._metadata is None:
+            return self._look_up()
+        if self._is_old(self._metadata):
+            try:
+                return self._look_up()
+            except WeatherError:
+                pass    # The one we have is better than none.
+        return self._metadata
+
+    def _is_old(self, metadata: dict[str, Any]) -> bool:
+        try:
+            age = self._clock() - datetime.fromisoformat(metadata["resolved_at"])
+        except (KeyError, TypeError, ValueError):
+            return True
+        return not timedelta(0) <= age < GRID_MAX_AGE
+
+    def _look_up(self) -> dict[str, Any]:
         point = f"{format_coordinate(self.latitude)},{format_coordinate(self.longitude)}"
         meta = self._get(f"{NWS_BASE}/points/{point}")
         props = meta.get("properties") or {}
         hourly_url = props.get("forecastHourly")
         if not hourly_url:
-            raise WeatherError(f"NWS has no hourly forecast for {point}")
+            raise WeatherError("NWS has no hourly forecast for this location")
         self._metadata = {
             "forecast_hourly": hourly_url,
             "grid_data": props.get("forecastGridData"),
             "timezone": props.get("timeZone"),
+            "resolved_at": self._clock().isoformat(),
         }
         return self._metadata
 
@@ -207,7 +235,16 @@ class NWSProvider(WeatherProvider):
 
     def hourly_forecast(self, hours: int = 12) -> list[HourlyForecast]:
         meta = self._resolve()
-        data = self._get(meta["forecast_hourly"])
+        try:
+            data = self._get(meta["forecast_hourly"])
+        except WeatherError as e:
+            if e.status != 404:
+                raise
+            # The grid was redrawn. Ask once where this place is now.
+            old_url, meta = meta["forecast_hourly"], self._look_up()
+            if meta["forecast_hourly"] == old_url:
+                raise
+            data = self._get(meta["forecast_hourly"])
         try:
             periods = data["properties"]["periods"]
             now = self._clock()
@@ -306,7 +343,15 @@ def _describe_nws_error(response: httpx.Response, url: str) -> str:
             "(it only covers the United States)."
             + (f" {detail}" if detail else "")
         )
-    return f"NWS returned HTTP {response.status_code} for {url}" + (f": {detail}" if detail else "")
+    return f"NWS returned HTTP {response.status_code} for {_what(url)}" + (
+        f": {detail}" if detail else ""
+    )
+
+
+def _what(url: str) -> str:
+    """`url` for a message. A /points/ address holds the house's coordinates,
+    and messages end up in logs that people share."""
+    return f"{NWS_BASE}/points" if "/points/" in url else url
 
 
 def _parse_dewpoint_f(dewpoint: dict[str, Any] | None) -> float | None:
