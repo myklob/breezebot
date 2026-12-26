@@ -119,6 +119,7 @@ def test_session_on_a_working_install(make_app):
         "needs_onboarding": False,
         "version": __version__,
         "auth": {"methods": []},
+        "can_quit": False,
     }
 
 
@@ -1744,3 +1745,81 @@ def test_run_server_listens_where_the_config_says(monkeypatch, state_path, confi
     assert (started["host"], started["port"]) == ("0.0.0.0", 9090)
     assert started["app"].state.runtime.store.path == config_path
     assert web_app.STATIC_DIR.name == "static"
+
+
+# ---- quitting the desktop app -------------------------------------------------------------------
+
+
+def test_the_desktop_app_can_be_quit_from_the_web_app(state_path):
+    quits: list[bool] = []
+    client = TestClient(create_app(make_config(), state_path, on_quit=lambda: quits.append(True)))
+
+    assert client.get("/api/session").json()["can_quit"] is True
+    response = client.post("/api/quit", json={})
+
+    assert (response.status_code, response.json()) == (200, {"ok": True})
+    assert quits == [True]
+
+
+def test_a_service_cannot_be_stopped_from_the_web_app(state_path):
+    client = TestClient(create_app(make_config(), state_path))
+
+    response = client.post("/api/quit", json={})
+
+    assert response.status_code == 409
+    assert "service" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("content_type", ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data", ""])
+def test_another_website_cannot_quit_the_app(state_path, content_type):
+    """These are the only kinds of POST a page elsewhere can make without permission."""
+    quits: list[bool] = []
+    client = TestClient(create_app(make_config(), state_path, on_quit=lambda: quits.append(True)))
+
+    response = client.post("/api/quit", content="{}", headers={"Content-Type": content_type})
+
+    assert response.status_code == 415
+    assert quits == []
+
+
+class FakeServer:
+    """Stands in for uvicorn's server. packaging/smoke_test.py quits the real one."""
+
+    starts = True
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self.should_exit = False
+        self.started = False
+
+    def run(self) -> None:
+        self.started = self.starts
+        if self.started:
+            assert TestClient(self.config.app).post("/api/quit", json={}).status_code == 200
+            assert self.should_exit is True
+
+
+def test_quitting_tells_the_server_to_stop(monkeypatch, state_path):
+    import uvicorn
+
+    servers: list[FakeServer] = []
+    monkeypatch.setattr(uvicorn, "Server", lambda config: servers.append(FakeServer(config)) or servers[-1])
+    cfg = make_config(web=WebServerConfig(host="127.0.0.1", port=9090))
+
+    run_server(cfg, state_path, can_quit=True)
+
+    (server,) = servers
+    assert server.should_exit is True
+    assert (server.config.host, server.config.port) == ("127.0.0.1", 9090)
+
+
+def test_a_desktop_app_that_cannot_start_exits_with_an_error(monkeypatch, state_path):
+    import uvicorn
+
+    monkeypatch.setattr(FakeServer, "starts", False)
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+
+    with pytest.raises(SystemExit) as stopped:
+        run_server(make_config(), state_path, can_quit=True)
+
+    assert stopped.value.code == 3

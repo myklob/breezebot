@@ -6,7 +6,8 @@ the polling loop and the web app in one process, and opens the browser —
 where first-run setup asks for the address.
 
 Running it a second time just opens the browser on the copy that's
-already running.
+already running. With no window to close, it is stopped from the web app:
+Settings > About > Quit BreezeBot.
 """
 from __future__ import annotations
 
@@ -115,9 +116,10 @@ def main() -> int:
     if open_browser:
         _open_browser_later(url)
     try:
-        run_server(rt)
+        run_server(rt, can_quit=True)
     finally:
         scheduler.shutdown(wait=False)
+    logger.info("BreezeBot stopped")
     return 0
 
 

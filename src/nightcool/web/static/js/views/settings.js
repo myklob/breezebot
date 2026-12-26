@@ -307,6 +307,28 @@ function windowsPage(root) {
 
 // ---- Account / About ----------------------------------------------------------
 
+/** Stop the desktop app. It has no window of its own, so this is its only Quit. */
+async function quit(root) {
+  const sure = await confirmDialog({
+    title: "Quit BreezeBot?",
+    body: "It stops watching the weather, so you won't be told when to open or close the windows until you start it again.",
+    confirm: "Quit", danger: true,
+  });
+  if (!sure) return;
+  try {
+    await api.quit();
+  } catch (error) {
+    toast(error.detail || "Couldn't quit. Please try again.", "error", 6000);
+    return;
+  }
+  // Nothing on this page works any more, so leave nothing to press.
+  const heading = h("h1", { tabindex: "-1" }, "BreezeBot is closed");
+  mount(root, h("main", { class: "shell" },
+    h("div", { class: "empty" }, heading,
+      h("p", null, "You can close this tab. To start again, open BreezeBot the way you did before."))));
+  heading.focus();
+}
+
 function accountPage(root, { onSignedOut }) {
   const session = state.session;
   const rerun = h("button", {
@@ -326,6 +348,7 @@ function accountPage(root, { onSignedOut }) {
         "BreezeBot is open source. There is no account: whoever can reach this page can change these settings, so keep it on a network you trust."),
       rerun,
       h("a", { class: "btn btn-ghost", href: "https://github.com/myklob/breezebot#readme", target: "_blank", rel: "noopener" }, "Documentation"),
+      session.can_quit ? h("button", { type: "button", class: "btn btn-danger", onClick: () => quit(root) }, "Quit BreezeBot") : null,
     );
     return;
   }

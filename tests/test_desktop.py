@@ -186,6 +186,7 @@ class Launch:
 
     def __init__(self) -> None:
         self.served: list[Runtime] = []
+        self.can_quit: bool | None = None
         self.polling: list[Runtime] = []
         self.scheduler = FakeScheduler()
         self.browser_later: list[str] = []
@@ -202,8 +203,9 @@ class Launch:
         self.polling.append(rt)
         return self.scheduler
 
-    def run_server(self, rt: Runtime) -> None:
+    def run_server(self, rt: Runtime, *, can_quit: bool = False) -> None:
         assert self.scheduler.shutdowns == []
+        self.can_quit = can_quit
         self.served.append(rt)
         if self.server_error is not None:
             raise self.server_error
@@ -241,6 +243,7 @@ def test_first_double_click_sets_up_and_starts_everything(launch, tmp_path):
     assert launch.browser_later == ["http://127.0.0.1:8765"]
     assert launch.browser_now == []
     assert launch.scheduler.shutdowns == [False]
+    assert launch.can_quit is True           # There is no window to close.
 
 
 def test_second_double_click_just_opens_the_browser(launch):
@@ -341,7 +344,7 @@ def test_a_windowed_start_gets_streams_to_write_to(launch, monkeypatch):
     monkeypatch.setattr(sys, "stderr", None)
     opened: list[object] = []
 
-    def serve(rt):
+    def serve(rt, **kwargs):
         assert sys.stdout is not None and sys.stderr is not None
         assert sys.stderr.isatty() is False
         print("the server can print", file=sys.stderr)

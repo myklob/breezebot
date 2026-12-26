@@ -30,8 +30,9 @@ all start the same program:
   checks the forecast every 15 minutes and sends the notifications.
 - Starting it again while it is running only opens the browser on the copy
   that is already there.
-- There is no tray icon and no Quit button yet. Each section below says how
-  to stop it.
+- To stop it, open the app and choose **Settings > About > Quit BreezeBot**.
+  There is no tray icon. If the page won't open, each section below has
+  another way.
 - It does not update itself. To upgrade, install the newer download as
   described in each section. Your settings are kept separately from the
   program (see [Where your data lives](#where-your-data-lives)), so
@@ -52,8 +53,8 @@ The same folder holds `nightcool.exe`, the command line (run
 
 - **Start it with Windows:** press Win+R, enter `shell:startup`, and put a
   shortcut to `BreezeBot.exe` in the folder that opens.
-- **Stop it:** Task Manager, find BreezeBot, **End task**. Or in a terminal:
-  `taskkill /IM BreezeBot.exe /F`.
+- **Stop it:** Settings > About > **Quit BreezeBot**. If that isn't possible:
+  Task Manager, find BreezeBot, **End task**.
 - **Upgrade:** stop it, delete the old `BreezeBot` folder, unzip the new one
   in its place, start it.
 - **Uninstall:** stop it and delete the folder. To remove your settings and
@@ -79,8 +80,8 @@ The download is for Apple Silicon. On an Intel Mac use
 
 - **Start it at login:** System Settings > General > Login Items, add
   BreezeBot.
-- **Stop it:** Activity Monitor, find BreezeBot, **Quit**. Or in Terminal:
-  `pkill -f BreezeBot.app`.
+- **Stop it:** Settings > About > **Quit BreezeBot**. If that isn't possible:
+  Activity Monitor, find BreezeBot, **Quit**.
 - **Upgrade:** stop it, then drag the new version to Applications and
   replace the old one.
 - **Uninstall:** stop it and move the app to the Trash. To remove your
@@ -115,7 +116,8 @@ folder each time.
 - **Start it at login:** add the file to your desktop's startup applications.
   For something that should run whether or not you are logged in, use the
   .deb or `install.sh --service` instead.
-- **Stop it:** `pkill -f breezebot-desktop`
+- **Stop it:** Settings > About > **Quit BreezeBot**, or
+  `pkill -f breezebot-desktop`.
 - **Upgrade:** stop it and replace the file with the new one.
 - **Uninstall:** stop it and delete the file. To remove your settings and
   history as well, delete `~/.config/breezebot`.
