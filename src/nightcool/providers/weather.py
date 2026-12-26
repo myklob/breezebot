@@ -333,6 +333,10 @@ class CachedWeatherProvider(WeatherProvider):
 
     The forecast only changes hourly, but the web UI asks for it on every
     page load. Hours that have since passed are trimmed off the front.
+
+    If a refresh fails, the last forecast is served for up to `max_stale_s`
+    and `stale_reason` says so: one failed request shouldn't leave a house
+    with its windows open and nobody watching.
     """
 
     def __init__(
@@ -340,16 +344,19 @@ class CachedWeatherProvider(WeatherProvider):
         inner: WeatherProvider,
         *,
         ttl_s: float = 600.0,
+        max_stale_s: float = 3 * 3600.0,
         monotonic: Callable[[], float] = _time.monotonic,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._inner = inner
         self._ttl_s = ttl_s
+        self._max_stale_s = max_stale_s
         self._monotonic = monotonic
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._cached: list[HourlyForecast] | None = None
         self._cached_hours = 0
         self._fetched_at = 0.0
+        self.stale_reason: str | None = None
 
     def timezone(self) -> str | None:
         return self._inner.timezone()
@@ -360,14 +367,24 @@ class CachedWeatherProvider(WeatherProvider):
             and hours <= self._cached_hours
             and self._monotonic() - self._fetched_at < self._ttl_s
         )
-        if not fresh:
-            self._cached = self._inner.hourly_forecast(hours=hours)
-            self._cached_hours = hours
-            self._fetched_at = self._monotonic()
-        assert self._cached is not None
+        if fresh:
+            self.stale_reason = None
+        else:
+            try:
+                self._cached = self._inner.hourly_forecast(hours=hours)
+                self._cached_hours = hours
+                self._fetched_at = self._monotonic()
+                self.stale_reason = None
+            except WeatherError as e:
+                if not self._live() or self._monotonic() - self._fetched_at >= self._max_stale_s:
+                    raise
+                self.stale_reason = f"{e} Using the last forecast that arrived."
+        return self._live()[:hours]
+
+    def _live(self) -> list[HourlyForecast]:
+        """What's in memory, from the current hour on."""
         now = self._clock()
-        live = [
-            h for h in self._cached
+        return [
+            h for h in self._cached or ()
             if h.timestamp.tzinfo is None or h.timestamp + timedelta(hours=1) > now
         ]
-        return list(live[:hours])
