@@ -141,7 +141,7 @@ describe("the 15-minute poll", () => {
     const status = (await (await api("GET", "/api/status", { cookie: home.cookie, env: settings })).json()) as any;
     expect(status.decision.action).toBe("open");
     expect(status.windows_state).toEqual({
-      last_action: "open", since: "2026-07-14T21:15:00-06:00", open_windows: ["all"],
+      last_action: "open", since: "2026-07-14T21:15:00-06:00", opens_at: null, open_windows: ["all"],
     });
     const shown = (await (await api("GET", "/api/history", { cookie: home.cookie, env: settings })).json()) as any;
     expect(shown.events).toHaveLength(1);
@@ -318,21 +318,131 @@ describe("the 15-minute poll", () => {
 
 describe("advance notice", () => {
   it("names the hour when the cool air is still on its way", async () => {
-    // 19:15, still hot out; the forecast turns cool at 21:00.
+    // 19:15. Cool enough to keep windows open, not to open them; that comes at 21:00.
     vi.setSystemTime(at("2026-07-14T19:15:00"));
     const home = await household("sam@example.com", ["ntfy"]);
     const calls = mockOutbound({
-      ...weatherRoutes(at("2026-07-14T19:00:00") / 1000, [84, 80, ...COOL_NIGHT.slice(0, 22)]),
+      ...weatherRoutes(at("2026-07-14T19:00:00") / 1000, [77, 77, ...COOL_NIGHT.slice(0, 22)]),
       [NTFY]: () => new Response("{}"),
     });
     await tick();
     const ntfy = sentTo(calls, NTFY);
     expect(ntfy).toHaveLength(1);
     expect(ntfy[0]?.headers.get("Title")).toBe("Open the windows at 21:00");
-    expect((await historyOf(home.id))[0]).toMatchObject({ title: "Open the windows at 21:00", notified: 1 });
+    expect((await historyOf(home.id))[0]).toMatchObject({
+      title: "Open the windows at 21:00", notified: 1, open_at: "2026-07-14T21:00:00-06:00",
+    });
 
     // The status endpoint keeps the bare verb; the app adds the time itself.
     const status = (await (await api("GET", "/api/status", { cookie: home.cookie, env: settings })).json()) as any;
     expect(status.decision).toMatchObject({ title: "Open the windows", open_at: "2026-07-14T21:00:00-06:00" });
+
+    // Until nine the windows are shut: nothing more is sent, and the plan says so.
+    expect(status.windows_state).toMatchObject({ last_action: "open", opens_at: "2026-07-14T21:00:00-06:00" });
+    expect(status.timeline.slice(0, 3).map((p: any) => p.windows_open)).toEqual([false, false, true]);
+    vi.setSystemTime(at("2026-07-14T19:45:00"));
+    await tick();
+    expect(sentTo(calls, NTFY)).toHaveLength(1);
+  });
+});
+
+describe("one typed-in reading, a whole night", () => {
+  /** 78 in the afternoon, a steady 58 from 21:00: down to the 70-degree floor well before midnight. */
+  const STEADY = Array.from({ length: 24 }, () => 58);
+
+  async function titlesUntil(calls: OutboundCall[], end: number): Promise<string[]> {
+    const heard: string[] = [];
+    for (let now = Date.now() + 15 * 60_000; now <= end; now += 15 * 60_000) {
+      const before = sentTo(calls, NTFY).length;
+      vi.setSystemTime(now);
+      await tick();
+      for (const call of sentTo(calls, NTFY).slice(before)) {
+        const clock = new Date(now - 6 * 3600_000).toISOString().slice(11, 16);
+        heard.push(`${clock} ${call.headers.get("Title")}`);
+      }
+    }
+    return heard;
+  }
+
+  it("still gets its close at the comfort floor, worded as the estimate it is", async () => {
+    const home = await household("sam@example.com", ["ntfy"]);
+    await api("PUT", "/api/preferences", {
+      cookie: home.cookie, env: settings, body: { comfort_floor: { min_indoor_f: 70 } },
+    });
+    const calls = services({ ...weatherRoutes(FORECAST_START, STEADY) });
+    await tick();
+    expect(await titlesUntil(calls, at("2026-07-14T23:45:00"))).toEqual(["22:15 Close the windows"]);
+    const body = new TextDecoder().decode(sentTo(calls, NTFY)[1]?.body);
+    expect(body).toContain("Going by the last temperature you entered, it's probably about");
+
+    const state = await stateOf(home.id);
+    expect(state).toMatchObject({
+      indoor_temp_f: 78, last_action: "close", last_close_cause: "comfort_floor",
+      last_close_at: "2026-07-14T22:15:00-06:00", indoor_estimate_typed_f: 78,
+      indoor_estimate_typed_at: state.indoor_temp_at,
+    });
+    expect(state.indoor_estimate_f).toBeLessThan(70);
+    const status = (await (await api("GET", "/api/status", { cookie: home.cookie, env: settings })).json()) as any;
+    expect(status.indoor.temperature_f).toBe(78);
+    expect(status.indoor.estimate_f).toBeLessThan(70);
+    expect(status.timeline[0].indoor_f).toBe(status.indoor.estimate_f);
+  });
+
+  it("starts over from a new reading", async () => {
+    const home = await household("sam@example.com", ["ntfy"]);
+    const calls = services({ ...weatherRoutes(FORECAST_START, STEADY) });
+    await tick();
+    await titlesUntil(calls, at("2026-07-14T21:45:00"));
+    expect((await stateOf(home.id)).indoor_estimate_f).toBeLessThan(75);
+    await api("POST", "/api/indoor-temp", { cookie: home.cookie, env: settings, body: { temperature_f: 80 } });
+    const status = (await (await api("GET", "/api/status", { cookie: home.cookie, env: settings })).json()) as any;
+    expect(status.indoor).toMatchObject({ temperature_f: 80, estimate_f: 80 });
+  });
+
+  it("watches the comfort floor through a weather outage, and writes down the close", async () => {
+    const home = await household("sam@example.com", ["ntfy"]);
+    services();
+    await tick();
+    vi.restoreAllMocks();
+    vi.setSystemTime(EVENING + 24 * 3600_000 + 12 * 3600_000);     // Long after any saved forecast.
+    await env.DB.prepare("UPDATE user_state SET indoor_temp_f = 59, last_action_at = ?2 WHERE user_id = ?1")
+      .bind(home.id, "2026-07-16T08:30:00-06:00").run();
+    const { keys } = await env.CACHE.list();
+    await Promise.all(keys.map((key) => env.CACHE.delete(key.name)));
+    const calls = mockOutbound({
+      "https://api.weather.gov/": () => new Response("down", { status: 502 }),
+      [NTFY]: () => new Response("{}"),
+    });
+    await tick();
+    expect(sentTo(calls, NTFY).map((call) => call.headers.get("Title"))).toEqual(["Close the windows"]);
+    expect((await historyOf(home.id)).at(-1)).toMatchObject({
+      action: "close", cause: "comfort_floor", outdoor_f: null, notified: 1,
+    });
+  });
+});
+
+describe("a window that has to wait for the rain", () => {
+  it("is offered on its own once it stops, in one more message", async () => {
+    const home = await household("sam@example.com", ["ntfy"]);
+    await api("PUT", "/api/preferences", {
+      cookie: home.cookie, env: settings,
+      body: {
+        warnings: { warn_on_rain: true },
+        windows: [
+          { id: "bath", name: "Bathroom", exposure: "tiled" },
+          { id: "bed", name: "Bedroom", exposure: "exposed" },
+        ],
+      },
+    });
+    await env.DB.prepare(
+      `UPDATE user_state SET last_action = 'open', last_action_at = ?2, open_windows = '["bath"]' WHERE user_id = ?1`,
+    ).bind(home.id, "2026-07-14T20:15:00-06:00").run();
+    const calls = services();
+    await tick();
+    vi.setSystemTime(EVENING + 15 * 60_000);
+    await tick();
+    expect(sentTo(calls, NTFY).map((call) => call.headers.get("Title"))).toEqual(["Open: Bedroom"]);
+    expect((await stateOf(home.id)).open_windows).toBe('["bath","bed"]');
+    expect((await historyOf(home.id)).map((row) => row.title)).toEqual(["Open: Bedroom"]);
   });
 });

@@ -98,9 +98,22 @@ export interface UserState {
   last_action_at: string | null;
   open_windows: string[];
   away_since: string | null;
+  opens_at: string | null;
+  last_close_cause: string | null;
+  last_close_at: string | null;
   indoor_temp_f: number | null;
   indoor_temp_at: string | null;
+  /** Null until windows have been opened since the reading was typed in. */
+  indoor_estimate: StoredEstimate | null;
   last_signature: string | null;
+}
+
+/** The engine's `IndoorEstimate`, as it is kept in `user_state`. */
+export interface StoredEstimate {
+  temperature_f: number;
+  at: string;
+  typed_f: number;
+  typed_at: string | null;
 }
 
 /** What a new account starts with: the same values a fresh self-hosted

@@ -773,3 +773,47 @@ def test_old_import_path_still_works():
     assert old.WeatherError is WeatherError
     assert old.CachedWeatherProvider is CachedWeatherProvider
     assert old.parse_wind_speed_mph is parse_wind_speed_mph
+
+
+# ---- a refresh that fails -----------------------------------------------------------------
+
+
+def test_one_failed_refresh_leaves_the_last_forecast_in_place():
+    inner = ScriptedWeather(steady_hours(NIGHT, 60.0, 24))
+    cached, ticker, clock = _cached(inner)
+    assert len(cached.hourly_forecast(hours=12)) == 12
+    assert cached.stale_reason is None
+
+    inner.error = WeatherError("The weather service is down.")
+    ticker.advance(3600)
+    clock.advance(hours=1)
+    hours = cached.hourly_forecast(hours=12)
+    # What has passed is dropped, and the failure isn't hidden.
+    assert hours[0].timestamp == NIGHT.replace(minute=0) + timedelta(hours=1)
+    assert "The weather service is down." in cached.stale_reason
+    assert "last forecast" in cached.stale_reason
+
+    inner.error = None
+    cached.hourly_forecast(hours=12)
+    assert cached.stale_reason is None
+
+
+def test_a_forecast_older_than_three_hours_is_not_served():
+    inner = ScriptedWeather(steady_hours(NIGHT, 60.0, 24))
+    cached, ticker, clock = _cached(inner)
+    cached.hourly_forecast(hours=12)
+    inner.error = WeatherError("down")
+    ticker.advance(3 * 3600 - 1)
+    clock.advance(hours=3)
+    assert cached.hourly_forecast(hours=12)
+    ticker.advance(1)
+    with pytest.raises(WeatherError):
+        cached.hourly_forecast(hours=12)
+
+
+def test_a_failure_with_nothing_in_memory_is_a_failure():
+    inner = ScriptedWeather()
+    inner.error = WeatherError("down")
+    cached, _, _ = _cached(inner)
+    with pytest.raises(WeatherError):
+        cached.hourly_forecast()

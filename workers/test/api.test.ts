@@ -360,10 +360,33 @@ describe("history", () => {
       windows: ["all"], indoor_f: 78, outdoor_f: 64, notified: true,
     });
     expect(history.summary).toEqual({
-      days: 30, open_notifications: 2, close_notifications: 1, nights_with_cooling: 2, open_hours: 9.5,
+      days: 30, open_notifications: 2, close_notifications: 1, nights_with_cooling: 2,
+      // 21:00 to the close at 06:30, then 21:30 until they left at 07:30.
+      open_hours: 19.5,
     });
     expect(((await (await get("/api/history")).json()) as any).days).toBe(30);
     expect(((await (await get("/api/history?days=365")).json()) as any).events).toHaveLength(5);
+  });
+
+  it("adds up every notification of the period, however long the list", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-07-16T12:00:00-06:00"));
+    const first = Date.parse("2025-09-01T21:00:00-06:00") / 1000;
+    const rows: D1PreparedStatement[] = [];
+    for (let n = 0; n < 300; n++) {
+      for (const [hours, action] of [[0, "open"], [6, "close"]] as const) {
+        const epoch = first + n * 86400 + hours * 3600;
+        rows.push(env.DB.prepare(
+          `INSERT INTO decisions (user_id, ts, ts_epoch, action, windows, notified) VALUES (?1, ?2, ?3, ?4, '[]', 1)`,
+        ).bind(userId, `${new Date((epoch - 6 * 3600) * 1000).toISOString().slice(0, 19)}-06:00`, epoch, action));
+      }
+    }
+    await env.DB.batch(rows);
+    const history = (await (await get("/api/history?days=365")).json()) as any;
+    expect(history.events).toHaveLength(500);
+    expect(history.summary).toEqual({
+      days: 365, open_notifications: 300, close_notifications: 300, nights_with_cooling: 300, open_hours: 1800,
+    });
   });
 
   it("only shows a user their own history, and checks `days`", async () => {

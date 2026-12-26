@@ -57,7 +57,14 @@ from ..config import (
     WebPushConfig,
     Window,
 )
-from ..engine import Decision, HourlyForecast, format_notification, project_timeline
+from ..engine import (
+    Decision,
+    HourlyForecast,
+    format_notification,
+    project_timeline,
+    recent_close_cause,
+    windows_open_now,
+)
 from ..notifiers import generate_vapid_keys, make_notifier
 from ..presets import PRESETS, apply_preset, matching_preset
 from ..providers.aqi import AqiProvider, aqi_category
@@ -422,17 +429,19 @@ def create_app(
         now = snap.now
         today = cfg.schedule.for_weekday(now.weekday())
         current = snap.forecast[0] if snap.forecast else None
+        ws = snap.window_state
         timeline = project_timeline(
-            cfg.schedule, snap.indoor_f, snap.forecast, cfg.gating,
+            cfg.schedule, snap.decision_indoor_f, snap.forecast, cfg.gating,
             windows=cfg.windows, prefs=cfg.prefs, comfort_floor=cfg.comfort_floor,
-            warnings=cfg.warnings, windows_open_now=snap.window_state.last_action == "open",
+            warnings=cfg.warnings, windows_open_now=bool(windows_open_now(ws, now)),
+            closed_for=recent_close_cause(ws, now),
         )
         outdoor = None
         if current is not None:
             outdoor = _hour_json(current)
             outdoor["aqi_source"] = snap.aqi.source if snap.aqi else None
             outdoor["aqi_category"] = aqi_category(current.aqi) if current.aqi is not None else None
-        ws = snap.window_state
+        estimate = snap.indoor_estimate
         return {
             "needs_onboarding": False,
             "version": __version__,
@@ -440,6 +449,7 @@ def create_app(
             "timezone": snap.timezone,
             "indoor": {
                 "temperature_f": snap.indoor_f,
+                "estimate_f": round(estimate.temperature_f, 1) if estimate else None,
                 "source": snap.indoor_source,
                 "updated_at": snap.indoor_updated_at,
             },
@@ -450,10 +460,12 @@ def create_app(
                 "leave_at": _hhmm(today.leave_at),
                 "home_all_day": today.home_all_day,
             },
+            "target_f": snap.target_f,
             "decision": _decision_json(snap.decision, cfg),
             "windows_state": {
                 "last_action": ws.last_action,
                 "since": _iso(ws.last_action_at),
+                "opens_at": _iso(ws.opens_at),
                 "open_windows": list(ws.open_windows),
             },
             "timeline": [
@@ -518,10 +530,12 @@ def create_app(
         path = rt.data_log_path
         if not path.exists():
             return {"days": days, "events": [], "summary": history.summarize([], days=days)}
-        since = rt.now() - timedelta(days=days)
+        now = rt.now()
+        since = now - timedelta(days=days)
         conn = history.connect(path)
         try:
             events = history.load_events(conn, since=since)
+            told = history.load_events(conn, since=since, limit=None, notified_only=True)
         finally:
             conn.close()
         return {
@@ -540,7 +554,7 @@ def create_app(
                 }
                 for e in events
             ],
-            "summary": history.summarize(events, days=days),
+            "summary": history.summarize(told, days=days, schedule=rt.cfg.schedule, now=now),
         }
 
     @app.post("/api/location/lookup")

@@ -210,6 +210,11 @@ npm run migrate:remote
 node ../scripts/build-web.mjs && npm run deploy:api && npm run deploy:cron
 ```
 
+Keep that order. The new code expects the new tables and columns, and an
+update only ever adds them, so the old code carries on working until it is
+replaced. Deployed the other way round, every request fails until the
+migration has run.
+
 Deploy both Workers each time: they share code, and have to agree about what
 a house should do.
 

@@ -17,7 +17,14 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 
 from . import history
 from .config import AppConfig, ConfigStore
-from .engine import Decision, advance, format_notification
+from .engine import (
+    Decision,
+    WindowState,
+    advance,
+    format_notification,
+    news_in,
+    windows_open_now,
+)
 from .notifiers import Notifier
 from .runtime import Runtime, SetupRequired, Snapshot
 from .thermal import Observation, connect, log_observation
@@ -56,7 +63,8 @@ def _run_once(rt: Runtime, notifier: Notifier | None) -> Decision:
     notify, new_state = advance(
         decision, snap.window_state, snap.now, schedule=cfg.schedule, prefs=cfg.prefs
     )
-    title, body = format_notification(decision, cfg.windows, snap.now)
+    news = news_in(decision, snap.window_state, new_state) if notify else decision
+    title, body = format_notification(news, cfg.windows, snap.now)
     sent = False
     if notify:
         try:
@@ -73,12 +81,18 @@ def _run_once(rt: Runtime, notifier: Notifier | None) -> Decision:
         )
     if new_state != snap.window_state:
         rt.save_window_state(new_state)
+    estimate = snap.indoor_estimate
+    if estimate is not None and (
+        new_state.last_action == "open" or estimate.temperature_f != estimate.typed_f
+    ):
+        # Until windows have been opened, the typed-in reading says it all.
+        rt.save_indoor_estimate(estimate)
 
-    _log_poll(rt, snap, title, sent, windows_open=new_state.last_action == "open")
+    _log_poll(rt, snap, title, sent, new_state)
     return decision
 
 
-def _log_poll(rt: Runtime, snap: Snapshot, title: str, sent: bool, *, windows_open: bool) -> None:
+def _log_poll(rt: Runtime, snap: Snapshot, title: str, sent: bool, state: WindowState) -> None:
     """Append this poll to the data log (thermal model + history). Soft-fails."""
     cur = snap.forecast[0] if snap.forecast else None
     decision = snap.decision
@@ -96,15 +110,16 @@ def _log_poll(rt: Runtime, snap: Snapshot, title: str, sent: bool, *, windows_op
                     wind_mph=cur.wind_speed_mph if cur else None,
                     rain_pct=cur.rain_chance_pct if cur else None,
                     action=decision.action,
-                    windows_open=windows_open,
+                    windows_open=bool(windows_open_now(state, snap.now)),
                     hvac_active=None,
                     indoor_source=snap.indoor_source,
                 ),
             )
         finally:
             conn.close()
-        if cur is not None:
-            # With no forecast there was no real decision to remember.
+        if cur is not None or sent:
+            # With no forecast there was no real decision to remember,
+            # unless it was "close up": the comfort floor needs no forecast.
             hconn = history.connect(path)
             try:
                 history.record_event(
@@ -116,9 +131,10 @@ def _log_poll(rt: Runtime, snap: Snapshot, title: str, sent: bool, *, windows_op
                         title=title,
                         reason=decision.reason,
                         windows=tuple(decision.eligible_windows),
-                        indoor_f=snap.indoor_f,
-                        outdoor_f=cur.temperature_f,
+                        indoor_f=round(snap.decision_indoor_f, 1),
+                        outdoor_f=cur.temperature_f if cur else None,
                         notified=sent,
+                        open_at=state.opens_at if sent and decision.action == "open" else None,
                     ),
                 )
             finally:

@@ -16,7 +16,18 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import AppConfig, ConfigStore
-from .engine import Decision, HourlyForecast, WindowState, decide
+from .engine import (
+    Decision,
+    HourlyForecast,
+    IndoorEstimate,
+    WindowState,
+    decide,
+    indoor_to_use,
+    recent_close_cause,
+    target_for,
+    track_indoor,
+    windows_open_now,
+)
 from .notifiers import Notifier, make_notifier
 from .providers.aqi import (
     AqiProvider,
@@ -64,7 +75,12 @@ class Problem:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """One consistent look at the house: inputs, and the decision they give."""
+    """One consistent look at the house: inputs, and the decision they give.
+
+    `indoor_f` is the reading itself. `decision_indoor_f` is the number the
+    decision was made with: the same, unless the reading was typed in a
+    while ago (see `IndoorEstimate`).
+    """
 
     now: datetime
     timezone: str | None
@@ -75,6 +91,9 @@ class Snapshot:
     aqi: AqiReading | None
     decision: Decision
     window_state: WindowState
+    decision_indoor_f: float
+    indoor_estimate: IndoorEstimate | None
+    target_f: float
     problems: list[Problem] = field(default_factory=list)
 
 
@@ -92,6 +111,9 @@ def window_state_from(state: dict[str, Any], cfg: AppConfig) -> WindowState:
         last_action_at=_parse_dt(state.get("last_action_time")),
         open_windows=tuple(open_windows),
         away_since=_parse_dt(state.get("away_since")),
+        opens_at=_parse_dt(state.get("opens_at")),
+        last_close_cause=state.get("last_close_cause"),
+        last_close_at=_parse_dt(state.get("last_close_time")),
     )
 
 
@@ -101,6 +123,31 @@ def window_state_into(state: dict[str, Any], ws: WindowState) -> None:
     state["last_action_time"] = ws.last_action_at.isoformat() if ws.last_action_at else None
     state["open_windows"] = list(ws.open_windows)
     state["away_since"] = ws.away_since.isoformat() if ws.away_since else None
+    state["opens_at"] = ws.opens_at.isoformat() if ws.opens_at else None
+    state["last_close_cause"] = ws.last_close_cause
+    state["last_close_time"] = ws.last_close_at.isoformat() if ws.last_close_at else None
+
+
+def indoor_estimate_from(state: dict[str, Any]) -> IndoorEstimate | None:
+    """The saved indoor estimate, or None if there isn't a usable one."""
+    saved = state.get("indoor_estimate")
+    if not isinstance(saved, dict):
+        return None
+    at = _parse_dt(saved.get("time"))
+    try:
+        temperature_f, typed_f = float(saved["temperature_f"]), float(saved["typed_f"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return IndoorEstimate(temperature_f, at, typed_f, saved.get("typed_time")) if at else None
+
+
+def indoor_estimate_into(state: dict[str, Any], estimate: IndoorEstimate) -> None:
+    state["indoor_estimate"] = {
+        "temperature_f": round(estimate.temperature_f, 3),
+        "time": estimate.at.isoformat(),
+        "typed_f": estimate.typed_f,
+        "typed_time": estimate.typed_at,
+    }
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -308,11 +355,14 @@ class Runtime:
         here: the caller gets an empty forecast and a Problem."""
         problems: list[Problem] = []
         try:
-            hourly = self.weather().hourly_forecast(hours=hours)
+            weather = self.weather()
+            hourly = weather.hourly_forecast(hours=hours)
         except GeocodeError as e:
             return [], None, [Problem("location", str(e))]
         except WeatherError as e:
             return [], None, [Problem("weather", str(e))]
+        if isinstance(weather, CachedWeatherProvider) and weather.stale_reason:
+            problems.append(Problem("weather", weather.stale_reason))
         self._remember_nws_metadata()
 
         reading: AqiReading | None = None
@@ -339,6 +389,9 @@ class Runtime:
     def save_window_state(self, ws: WindowState) -> None:
         update_state(self.state_path, lambda st: window_state_into(st, ws))
 
+    def save_indoor_estimate(self, estimate: IndoorEstimate) -> None:
+        update_state(self.state_path, lambda st: indoor_estimate_into(st, estimate))
+
     # ---- the whole picture -------------------------------------------------
 
     def snapshot(self, *, hours: int = FORECAST_HOURS) -> Snapshot:
@@ -359,17 +412,29 @@ class Runtime:
         problems.extend(forecast_problems)
         now = self.now()
         window_state = self.window_state(state)
+        estimate: IndoorEstimate | None = None
+        decision_indoor_f, is_estimate = indoor_f, False
+        if cfg.indoor_temp.source == "manual":
+            # Nobody types a new reading every 15 minutes, so work out where
+            # the house has got to since the last one.
+            estimate = track_indoor(
+                indoor_estimate_from(state), indoor_f, state.get("indoor_temp_time"),
+                window_state, now, forecast[0].temperature_f if forecast else None,
+            )
+            decision_indoor_f, is_estimate = indoor_to_use(estimate)
         decision = decide(
             now,
             cfg.schedule,
-            indoor_f,
+            decision_indoor_f,
             forecast,
             cfg.gating,
             windows=cfg.windows,
             prefs=cfg.prefs,
             comfort_floor=cfg.comfort_floor,
             warnings=cfg.warnings,
-            open_windows=window_state.open_windows,
+            open_windows=windows_open_now(window_state, now),
+            closed_for=recent_close_cause(window_state, now),
+            indoor_is_estimate=is_estimate,
         )
         return Snapshot(
             now=now,
@@ -381,5 +446,8 @@ class Runtime:
             aqi=reading,
             decision=decision,
             window_state=window_state,
+            decision_indoor_f=decision_indoor_f,
+            indoor_estimate=estimate,
+            target_f=target_for(now, cfg.schedule),
             problems=problems,
         )

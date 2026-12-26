@@ -1,6 +1,8 @@
 """Tests for the decision engine."""
 from __future__ import annotations
 
+import math
+from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 
 import pytest
@@ -20,16 +22,23 @@ from nightcool.engine import (
     AWAY_HOLD_HOURS,
     Decision,
     HourlyForecast,
+    IndoorEstimate,
     Recommendation,
     WindowState,
     advance,
     decide,
     decide_actions,
     format_notification,
+    indoor_to_use,
     is_quiet_hours,
+    news_in,
     predict_indoor_path,
     project_timeline,
+    recent_close_cause,
     should_notify,
+    target_for,
+    track_indoor,
+    windows_open_now,
 )
 
 
@@ -589,15 +598,20 @@ def test_advance_full_close_clears_the_open_windows():
     later = SAT_2PM + timedelta(hours=3)
     notify, state = advance(CLOSE_ALL, opened, later, schedule=_every_day())
     assert notify is True
-    assert state == WindowState("close", later, (), None)
+    assert state == WindowState(
+        "close", later, last_close_cause=CLOSE_ALL.cause, last_close_at=later
+    )
 
 
 def test_advance_partial_close_keeps_the_rest_open():
     opened = WindowState("open", SAT_2PM, ("a", "b"))
     close_a = Decision("close", ["a"], None, SAT_2PM, "", cause="rain")
-    notify, state = advance(close_a, opened, SAT_2PM + timedelta(hours=1), schedule=_every_day())
+    later = SAT_2PM + timedelta(hours=1)
+    notify, state = advance(close_a, opened, later, schedule=_every_day())
     assert notify is True
-    assert state == WindowState("open", SAT_2PM, ("b",), None)
+    assert state == WindowState(
+        "open", SAT_2PM, ("b",), last_close_cause="rain", last_close_at=later
+    )
     # Asking again for the same window is not news.
     assert advance(close_a, state, SAT_2PM + timedelta(hours=2), schedule=_every_day()) == (
         False, state
@@ -609,7 +623,7 @@ def test_advance_partial_close_of_the_last_window_is_a_full_close():
     close_a = Decision("close", ["a"], None, SAT_2PM, "", cause="rain")
     later = SAT_2PM + timedelta(hours=1)
     assert advance(close_a, opened, later, schedule=_every_day()) == (
-        True, WindowState("close", later, (), None)
+        True, WindowState("close", later, last_close_cause="rain", last_close_at=later)
     )
 
 
@@ -891,3 +905,339 @@ def test_format_without_a_clock_or_an_opening_time_is_the_bare_verb():
     # Closing is never "at": it is always about now.
     close = Decision("close", [], None, BASE + timedelta(hours=2), "Warm.")
     assert format_notification(close, windows, BASE)[0] == "Close the windows"
+
+
+# ---- a night in progress: what is wrong now comes before what may be fine later ----
+
+
+NIGHT_8PM = datetime(2024, 6, 15, 20, 0, tzinfo=timezone.utc)      # Saturday
+
+
+def _forecast(temps, start=NIGHT_8PM, **overrides):
+    hours = []
+    for i, temp in enumerate(temps):
+        fields = dict(
+            timestamp=start + timedelta(hours=i), temperature_f=float(temp),
+            wind_speed_mph=5.0, wind_gust_mph=5.0, wind_direction_deg=270.0,
+            rain_chance_pct=0.0, dew_point_f=45.0, aqi=20.0,
+        )
+        for key, value in overrides.items():
+            fields[key] = value[i] if isinstance(value, list) else value
+        hours.append(HourlyForecast(**fields))
+    return hours
+
+
+ONE = [Window(id="w", name="Bedroom")]
+
+
+@pytest.mark.parametrize("forecast, cause, options", [
+    (_forecast([75, 74, 64, 62]), "warmup", {}),
+    (_forecast([62] * 4, dew_point_f=[66.0, 66.0, 50.0, 50.0]), "humidity",
+     {"gating": Gating(max_dew_point_f=60)}),
+    (_forecast([62] * 4, wind_direction_deg=[90.0, 90.0, 270.0, 270.0]), "wind",
+     {"warnings": WarningPrefs(bad_wind_sector_deg=(60, 120))}),
+    (_forecast([45, 48, 55, 55]), "too_cold", {}),
+])
+def test_open_windows_are_closed_for_what_is_wrong_now(forecast, cause, options):
+    """Good air two hours off used to hide the bad air coming in now."""
+    decision = decide(
+        NIGHT_8PM, _every_day(), 71.0, forecast, options.pop("gating", None),
+        windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=50), open_windows=["w"], **options,
+    )
+    assert (decision.action, decision.cause) == ("close", cause)
+
+
+def test_a_degree_too_warm_for_an_hour_gets_nobody_out_of_bed():
+    decision = decide(
+        NIGHT_8PM, _every_day(), 66.0, _forecast([67, 65, 62, 62]),
+        windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=55), open_windows=["w"],
+    )
+    assert decision.action == "open"
+    # The same degree without better to come is worth a close.
+    decision = decide(
+        NIGHT_8PM, _every_day(), 66.0, _forecast([67, 68, 70, 72]),
+        windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=55), open_windows=["w"],
+    )
+    assert (decision.action, decision.cause) == ("close", "warmup")
+
+
+def test_the_comfort_floor_needs_no_forecast():
+    floor = ComfortFloor(min_indoor_f=62)
+    at_floor = decide(NIGHT_8PM, None, 61.8, [], windows=ONE, comfort_floor=floor, open_windows=["w"])
+    assert (at_floor.action, at_floor.cause) == ("close", "comfort_floor")
+    # Windows shut, or the house still warm: nothing to say.
+    for indoor, open_windows in [(61.8, []), (70.0, ["w"])]:
+        quiet = decide(
+            NIGHT_8PM, None, indoor, [], windows=ONE, comfort_floor=floor, open_windows=open_windows
+        )
+        assert (quiet.action, quiet.cause) == ("wait_until", "no_forecast")
+
+
+def test_shut_windows_stay_shut_for_a_very_short_opening():
+    seven = NIGHT_8PM.replace(hour=7) + timedelta(days=2)      # Monday; they leave at 07:30.
+    options = dict(windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=55))
+    shut = decide(seven, _commuter(), 71.0, _forecast([62] * 6, start=seven), **options)
+    assert shut.action == "wait_until"
+    # Windows that are open already may as well stay open to the end.
+    already = decide(
+        seven, _commuter(), 71.0, _forecast([62] * 6, start=seven), open_windows=["w"], **options
+    )
+    assert already.action == "open"
+
+
+def test_close_by_is_judged_against_the_house_as_it_will_be_then():
+    # 75 outside at midnight is cooler than the house is now (78), but not
+    # than it will be after four hours of 64-degree air.
+    decision = decide(
+        NIGHT_8PM, _every_day(70), 78.0, _forecast([66, 64, 64, 64, 75, 77, 80]),
+        windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=50),
+    )
+    assert decision.close_at == NIGHT_8PM + timedelta(hours=4)
+
+
+def test_close_by_never_names_a_time_that_reads_as_past():
+    nine = NIGHT_8PM.replace(hour=9, minute=10)
+    decision = decide(
+        nine, _every_day(66), 74.0, _forecast([62] * 24, start=nine.replace(minute=0)),
+        windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=50),
+    )
+    assert decision.action == "open"
+    # The next morning is 21 hours off: "Close by 06:00" at 09:10 would confuse.
+    assert "Close by" not in decision.reason
+    assert decision.close_at > nine
+
+
+def test_a_warm_up_just_before_leaving_gives_the_leave_time():
+    monday = NIGHT_8PM + timedelta(days=2)
+    options = dict(windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=50))
+    near = _forecast([62] * 10 + [72, 76, 80], start=monday)       # Warm from 06:00.
+    assert "Close by 07:30" in decide(monday, _commuter(), 74.0, near, **options).reason
+    early = _forecast([62] * 8 + [72, 76, 80, 80, 80], start=monday)      # Warm from 04:00.
+    assert "Close by 04:00" in decide(monday, _commuter(), 74.0, early, **options).reason
+
+
+def test_the_evening_goes_by_the_target_for_the_morning():
+    schedule = _every_day(72)
+    schedule.sun = DaySchedule(target_f=66, home_all_day=True)
+    options = dict(windows=ONE, comfort_floor=ComfortFloor(min_indoor_f=55))
+    assert target_for(NIGHT_8PM.replace(hour=16, minute=59), schedule) == 72
+    assert target_for(NIGHT_8PM.replace(hour=17), schedule) == 66
+    evening = decide(NIGHT_8PM, schedule, 70.0, _forecast([60] * 12), **options)
+    assert evening.action == "open" and "(target 66°F)" in evening.reason
+    nine = NIGHT_8PM.replace(hour=9)
+    morning = decide(nine, schedule, 70.0, _forecast([60] * 12, start=nine), **options)
+    assert morning.cause == "at_target"
+
+
+# ---- opening again after a close ----------------------------------------------------
+
+
+RAIN, GUSTS = WarningPrefs(warn_on_rain=True), WarningPrefs(warn_on_gusts=True)
+SECTOR = WarningPrefs(bad_wind_sector_deg=(60, 120))
+
+
+@pytest.mark.parametrize("cause, near, clear, options", [
+    ("air_quality", {"aqi": 95.0}, {"aqi": 89.0}, {"gating": Gating(max_aqi=100)}),
+    ("humidity", {"dew_point_f": 59.0}, {"dew_point_f": 57.5}, {"gating": Gating(max_dew_point_f=60)}),
+    ("rain", {"rain_chance_pct": 18.0}, {"rain_chance_pct": 14.0}, {"warnings": RAIN}),
+    ("gusts", {"wind_gust_mph": 17.0}, {"wind_gust_mph": 15.5}, {"warnings": GUSTS}),
+    ("wind", {"wind_direction_deg": 140.0}, {"wind_direction_deg": 150.0}, {"warnings": SECTOR}),
+])
+def test_opening_again_needs_the_reading_clearly_back_inside_its_limit(cause, near, clear, options):
+    """A reading hovering at the limit used to send "close" and "open" turn about."""
+    windows = [Window(id="w", name="Bedroom", security=Security.UNSECURE)]
+
+    def action(conditions, closed_for, open_windows=()):
+        return decide(
+            NIGHT_8PM, _every_day(), 71.0, _forecast([62] * 6, **conditions),
+            options.get("gating"), warnings=options.get("warnings"), windows=windows,
+            closed_for=closed_for, open_windows=open_windows,
+        )
+
+    assert action(near, None).action == "open"          # A first opening: the limit is the limit.
+    held = action(near, cause)
+    assert held.action != "open"
+    if cause not in ("rain", "gusts"):
+        assert (held.action, held.cause) == ("close", cause)        # And it says why.
+    assert "above" not in held.reason and "inside your blocked sector" not in held.reason
+    assert action(clear, cause).action == "open"
+    # The margin is for that one reading, and not for windows that are open.
+    assert action(near, "comfort_floor").action == "open"
+    assert action(near, cause, open_windows=["w"]).action == "open"
+
+
+def test_a_close_stops_mattering_after_six_hours():
+    state = WindowState(
+        "close", NIGHT_8PM, last_close_cause="rain", last_close_at=NIGHT_8PM
+    )
+    assert recent_close_cause(state, NIGHT_8PM + timedelta(hours=5, minutes=59)) == "rain"
+    assert recent_close_cause(state, NIGHT_8PM + timedelta(hours=6)) is None
+    assert recent_close_cause(WindowState(), NIGHT_8PM) is None
+
+
+# ---- advance: an opening that is still ahead, more windows, going out ------------------
+
+
+OPEN_AT_4PM = Decision(
+    "open", ["a", "b"], SAT_2PM + timedelta(hours=2), SAT_2PM + timedelta(hours=14), "", cause="cooling"
+)
+
+
+def test_nothing_is_sent_between_the_notice_and_the_hour_it_named():
+    notify, state = advance(OPEN_AT_4PM, None, SAT_2PM, schedule=_every_day())
+    assert notify and state.opens_at == SAT_2PM + timedelta(hours=2)
+    soon = SAT_2PM + timedelta(minutes=45)
+    assert windows_open_now(state, soon) == ()
+    for decision in (CLOSE_ALL, OPEN_BOTH, Decision("close", ["a"], None, soon, "", cause="rain")):
+        # The windows are shut: there is nothing to close.
+        assert advance(decision, state, soon, schedule=_every_day()) == (False, state)
+    # From that hour on they are open, and a close is a close.
+    four = SAT_2PM + timedelta(hours=2)
+    assert windows_open_now(state, four) == ("a", "b")
+    assert advance(CLOSE_ALL, state, four, schedule=_every_day())[0] is True
+
+
+def test_going_out_before_the_announced_hour_does_not_repeat_the_notice():
+    # Told at 16:00 to open at 18:00, out at 16:30, taken to be back by 17:00.
+    four = datetime(2024, 6, 17, 16, 0, tzinfo=timezone.utc)
+    decision = Decision("open", ["a"], four + timedelta(hours=2), None, "", cause="cooling")
+    schedule = _commuter(leave_at=time(16, 30))
+    _, state = advance(decision, None, four, schedule=schedule)
+    five = four + timedelta(hours=1)
+    assert advance(decision, state, five, schedule=schedule) == (False, state)
+
+
+def test_an_opening_within_ten_minutes_counts_as_now():
+    soon = replace(OPEN_AT_4PM, open_at=SAT_2PM + timedelta(minutes=10))
+    assert advance(soon, None, SAT_2PM, schedule=_every_day())[1].opens_at is None
+
+
+def test_a_window_that_becomes_safe_later_is_offered_on_its_own():
+    bath_open = WindowState("open", SAT_2PM - timedelta(hours=1), ("bath",))
+    both = replace(OPEN_AT_4PM, open_at=SAT_2PM, eligible_windows=["bath", "bed"])
+    notify, state = advance(both, bath_open, SAT_2PM, schedule=_every_day())
+    assert notify and state.open_windows == ("bath", "bed")
+    assert news_in(both, bath_open, state).eligible_windows == ["bed"]
+    names = [Window(id="bath", name="Bathroom"), Window(id="bed", name="Bedroom")]
+    assert format_notification(news_in(both, bath_open, state), names, SAT_2PM)[0] == "Open: Bedroom"
+    # Once. And not with only half an hour left of the night.
+    assert advance(both, state, SAT_2PM, schedule=_every_day())[0] is False
+    ending = replace(both, close_at=SAT_2PM + timedelta(minutes=30))
+    assert advance(ending, bath_open, SAT_2PM, schedule=_every_day())[0] is False
+
+
+def test_a_first_open_is_passed_on_whole():
+    notify, state = advance(OPEN_BOTH, WindowState(), SAT_2PM, schedule=_every_day())
+    assert notify and news_in(OPEN_BOTH, WindowState(), state) == OPEN_BOTH
+
+
+def test_a_routine_close_long_before_leaving_is_still_sent():
+    # Monday 03:00; they leave at 07:30. Four hours of warm air is not
+    # something to leave for the way out.
+    three = datetime(2024, 6, 17, 3, 0, tzinfo=timezone.utc)
+    opened = WindowState("open", three - timedelta(hours=5), ("a",))
+    assert advance(CLOSE_ALL, opened, three, schedule=_commuter())[0] is True
+    assert should_notify(CLOSE_ALL, "open", three, schedule=_commuter()) is True
+    six = three.replace(hour=6)
+    assert advance(CLOSE_ALL, opened, six, schedule=_commuter())[0] is False
+    assert should_notify(CLOSE_ALL, "open", six, schedule=_commuter()) is False
+
+
+@pytest.mark.parametrize("leave_at, hour, told", [
+    (time(7, 30), 7, True), (time(7, 30), 8, False), (time(7, 30), 15, False),
+    (time(7, 30), 16, True),            # Eight hours on.
+    (time(12, 0), 16, False), (time(12, 0), 17, True),      # The evening.
+    (time(16, 30), 16, True), (time(16, 30), 18, True),     # Back for the evening either way.
+    (time(18, 0), 20, False),           # Night shift.
+])
+def test_nobody_is_told_to_open_while_they_are_out(leave_at, hour, told):
+    now = datetime(2024, 6, 17, hour, 0, tzinfo=timezone.utc)       # Monday
+    decision = Decision("open", ["a"], now, None, "", cause="cooling")
+    assert advance(decision, None, now, schedule=_commuter(leave_at=leave_at))[0] is told
+
+
+def test_an_outage_does_not_end_the_time_they_are_away():
+    left = datetime(2024, 6, 17, 7, 30, tzinfo=timezone.utc)
+    away = WindowState("close", left, (), left)
+    nothing = Decision("wait_until", [], None, None, "", cause="no_forecast")
+    noon = left.replace(hour=12, minute=0)
+    assert advance(nothing, away, noon, schedule=_commuter()) == (False, away)
+    # Any other answer means that cooling window is over.
+    other = Decision("wait_until", [], None, None, "", cause="not_useful")
+    assert advance(other, away, noon, schedule=_commuter())[1].away_since is None
+
+
+# ---- a typed-in reading, hours later ------------------------------------------------------
+
+
+OPENED = WindowState("open", NIGHT_8PM, ("w",))
+TYPED = IndoorEstimate(76.0, NIGHT_8PM, 76.0, "typed at eight")
+
+
+def _track(previous, state, now, outdoor_f, typed_f=76.0, typed_at="typed at eight"):
+    return track_indoor(previous, typed_f, typed_at, state, now, outdoor_f)
+
+
+def test_with_the_windows_open_the_estimate_follows_the_air():
+    estimate, seen = TYPED, []
+    for quarter in range(1, 25):
+        estimate = _track(estimate, OPENED, NIGHT_8PM + timedelta(minutes=15 * quarter), 60.0)
+        seen.append(estimate.temperature_f)
+    assert seen == sorted(seen, reverse=True)
+    # The same curve the close time is worked out from, however often it's polled.
+    assert seen[-1] == pytest.approx(60 + 16 * math.exp(-0.6 * 6))
+    once = _track(TYPED, OPENED, NIGHT_8PM + timedelta(hours=6), 60.0)
+    assert once.temperature_f == pytest.approx(seen[-1])
+
+
+def test_the_estimate_waits_for_the_announced_hour():
+    state = replace(OPENED, opens_at=NIGHT_8PM + timedelta(hours=2))
+    assert _track(TYPED, state, NIGHT_8PM + timedelta(hours=1), 60.0).temperature_f == 76.0
+    later = _track(TYPED, state, NIGHT_8PM + timedelta(hours=3), 60.0)
+    assert later.temperature_f == pytest.approx(60 + 16 * math.exp(-0.6))
+
+
+def test_a_shut_house_holds_overnight_and_warms_up_by_the_evening():
+    shut = WindowState("close", NIGHT_8PM, ())
+    cooled = IndoorEstimate(62.0, NIGHT_8PM + timedelta(hours=9), 76.0, "typed at eight")   # 05:00
+    assert _track(cooled, shut, cooled.at + timedelta(hours=3), 58.0).temperature_f == 62.0
+    evening = _track(cooled, shut, cooled.at + timedelta(hours=14), 80.0)       # 19:00
+    assert 68.0 < evening.temperature_f < 76.0
+    # Never above what the person said, however hot it gets.
+    hot = _track(cooled, shut, cooled.at + timedelta(hours=14), 110.0)
+    assert hot.temperature_f == 76.0
+
+
+def test_a_new_reading_starts_over_and_an_old_estimate_is_dropped():
+    cooled = IndoorEstimate(62.0, NIGHT_8PM, 76.0, "typed at eight")
+    now = NIGHT_8PM + timedelta(minutes=15)
+    assert _track(cooled, OPENED, now, 60.0, typed_at="typed at nine").temperature_f == 76.0
+    assert _track(cooled, OPENED, now, 60.0, typed_f=70.0).temperature_f == 70.0
+    assert _track(cooled, OPENED, NIGHT_8PM + timedelta(hours=25), 60.0).temperature_f == 76.0
+    assert _track(None, OPENED, now, 60.0).temperature_f == 76.0
+
+
+def test_without_weather_the_estimate_waits_and_then_catches_up():
+    halfway = _track(TYPED, OPENED, NIGHT_8PM + timedelta(hours=1), None)
+    assert halfway == TYPED
+    caught_up = _track(halfway, OPENED, NIGHT_8PM + timedelta(hours=2), 60.0)
+    assert caught_up.temperature_f == pytest.approx(60 + 16 * math.exp(-1.2))
+
+
+def test_the_reading_is_used_as_typed_until_the_estimate_has_clearly_moved():
+    assert indoor_to_use(replace(TYPED, temperature_f=75.6)) == (76.0, False)
+    assert indoor_to_use(replace(TYPED, temperature_f=75.4)) == (75.4, True)
+
+
+@pytest.mark.parametrize("indoor, floor, open_windows, forecast", [
+    (71.43, 55, [], [60] * 8), (59.61, 60, ["w"], [55] * 8), (66.43, 55, ["w"], [75] * 8),
+    (64.37, 55, [], [55] * 8), (71.43, 70, [], [55] * 8),
+])
+def test_an_estimate_is_never_quoted_to_a_decimal(indoor, floor, open_windows, forecast):
+    decision = decide(
+        NIGHT_8PM, _every_day(), indoor, _forecast(forecast), windows=ONE,
+        comfort_floor=ComfortFloor(min_indoor_f=floor), open_windows=open_windows,
+        indoor_is_estimate=True,
+    )
+    assert f"about {indoor:.0f}°F" in decision.reason, decision.reason
+    assert f"{indoor:.1f}" not in decision.reason

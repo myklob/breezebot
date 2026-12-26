@@ -54,11 +54,13 @@ The current decision and everything behind it. `401` if not signed in
   "version": "0.2.0",
   "now": "2026-07-14T21:15:00-06:00",
   "timezone": "America/Denver",
-  "indoor":  {"temperature_f": 76.0, "source": "ManualSource", "updated_at": "…"},
+  "indoor":  {"temperature_f": 76.0, "estimate_f": 71.8, "source": "ManualSource",
+              "updated_at": "…"},
   "outdoor": {"ts": "…", "temp_f": 64.0, "dew_point_f": 48.2, "wind_mph": 6.0,
               "gust_mph": 11.0, "wind_dir_deg": 290.0, "rain_pct": 4.0,
               "aqi": 38.0, "aqi_source": "airnow", "aqi_category": "good"},
   "today":   {"weekday": "tue", "target_f": 72.0, "leave_at": "07:30", "home_all_day": false},
+  "target_f": 72.0,
   "decision": {
     "action": "open",               // "open" | "close" | "wait_until"
     "cause": "cooling",             // see causes below
@@ -70,8 +72,9 @@ The current decision and everything behind it. `401` if not signed in
     "warnings": ["Close Bedroom by 02:00 — rain chance 40%."],
     "expected_indoor_f": 70.4
   },
-  "windows_state": {"last_action": "open", "since": "…", "open_windows": ["bedroom"]},
-  "timeline": [{"ts": "…", "outdoor_f": 64.0, "indoor_f": 76.0, "windows_open": true}],
+  "windows_state": {"last_action": "open", "since": "…", "opens_at": null,
+                    "open_windows": ["bedroom"]},
+  "timeline": [{"ts": "…", "outdoor_f": 64.0, "indoor_f": 71.8, "windows_open": true}],
   "forecast": [{"ts": "…", "temp_f": 64.0, "dew_point_f": 48.2, "wind_mph": 6.0,
                 "gust_mph": 11.0, "wind_dir_deg": 290.0, "rain_pct": 4.0, "aqi": 38.0}],
   "problems": [{"source": "air_quality", "message": "…"}],
@@ -81,7 +84,23 @@ The current decision and everything behind it. `401` if not signed in
 
 `outdoor` is `null` and `forecast`/`timeline` are empty when the weather
 service can't be reached; `problems` says why and `decision` is a
-`wait_until` with cause `no_forecast`.
+`wait_until` with cause `no_forecast`. One exception: if the windows are open
+and the house is at its comfort floor, `decision` is still a `close`, since
+that needs no forecast. When a refresh fails, the last forecast is used for a
+few hours before it comes to that.
+
+`indoor.temperature_f` is the reading itself. A typed-in reading is only true
+when it is typed, so BreezeBot works out where the house has probably got to
+since: down with the windows open, back up during the next day, never above
+what was typed. That is `indoor.estimate_f`, and it is what the decision and
+the timeline use. It is `null` when a sensor supplies the reading.
+
+`target_f` is the target the decision uses: today's, and from 17:00 on
+tomorrow's, because a day's target is the temperature wanted by that morning.
+
+`windows_state.opens_at` is set when the last "open" named an hour that was
+still ahead. Until then the windows are shut, even though `last_action` is
+already `open`.
 
 Decision causes — `open`: `cooling`. `close`: `comfort_floor`, `air_quality`,
 `humidity`, `wind`, `too_cold`, `warmup`, `rain`, `gusts`. `wait_until`:
@@ -190,7 +209,10 @@ Sets the manually entered indoor temperature. → `{"ok": true, "indoor_f": 74.5
 
 ### `GET /api/history?days=30`  (1–365)
 
-One event per *change* in the recommendation, newest first.
+One event per *change* in the recommendation, newest first, and at most the
+newest 500. `indoor_f` is the number the decision was made with (see
+`indoor.estimate_f` above). `outdoor_f` is `null` for a close that was sent
+while the weather service was down.
 
 ```json
 {"days": 30,
@@ -200,6 +222,10 @@ One event per *change* in the recommendation, newest first.
  "summary": {"days": 30, "open_notifications": 12, "close_notifications": 11,
              "nights_with_cooling": 12, "open_hours": 96.5}}
 ```
+
+`summary` counts every notification of the period, including any past the 500
+listed. `open_hours` runs from each opening to its close, or to the time the
+household leaves if that comes first, since no close is sent then.
 
 ### `GET /api/savings`  (self-hosted)
 

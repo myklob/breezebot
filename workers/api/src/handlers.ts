@@ -5,7 +5,7 @@
  * and in docs/API.md.
  */
 import { PRESETS } from "../../engine/presets";
-import { isValidTimeZone, localTimeIn, toIso } from "../../engine/time";
+import { isValidTimeZone, localTimeIn, toIso, type LocalTime } from "../../engine/time";
 import {
   linkIdentity,
   parseEmail,
@@ -43,7 +43,7 @@ import { geocode, GeocodeError, MAX_ADDRESS_LENGTH, MIN_ADDRESS_LENGTH } from ".
 import { eventJson, summarize } from "../../lib/history";
 import { assertPublicHttpsUrl, HttpError, isObject, unprocessable, type JsonObject } from "../../lib/http";
 import { sendNotification } from "../../lib/notify";
-import { applyPreferences, preferencesJson } from "../../lib/preferences";
+import { applyPreferences, preferencesJson, type StoredPreferences } from "../../lib/preferences";
 import { allow, LIMITS, type Limit } from "../../lib/ratelimit";
 import { createSession, endSession, sessionCookie } from "../../lib/sessions";
 import { statusJson } from "../../lib/status";
@@ -301,6 +301,12 @@ async function postLocationLookup(rc: RequestContext): Promise<JsonObject> {
   };
 }
 
+/** Now, on the house's own clock. */
+function houseTime(rc: RequestContext, prefs: StoredPreferences): LocalTime {
+  const zone = prefs.location?.timezone;
+  return localTimeIn(rc.now, zone && isValidTimeZone(zone) ? zone : "UTC");
+}
+
 async function postIndoorTemp(rc: RequestContext): Promise<JsonObject> {
   const user = requireUser(rc);
   const body = await rc.body();
@@ -310,9 +316,7 @@ async function postIndoorTemp(rc: RequestContext): Promise<JsonObject> {
   }
   // Stamped on the house's own clock, like every other time the app shows.
   const { prefs } = await loadAccount(rc.env.DB, user.id);
-  const zone = prefs.location?.timezone;
-  const at = localTimeIn(rc.now, zone && isValidTimeZone(zone) ? zone : "UTC");
-  await setIndoorTemp(rc.env.DB, user.id, value, toIso(at));
+  await setIndoorTemp(rc.env.DB, user.id, value, toIso(houseTime(rc, prefs)));
   return { ok: true, indoor_f: value };
 }
 
@@ -324,8 +328,15 @@ async function getHistory(rc: RequestContext): Promise<JsonObject> {
     days = /^\d{1,3}$/.test(asked) ? Number(asked) : 0;
     if (days < 1 || days > 365) throw unprocessable("days: must be a whole number from 1 to 365");
   }
-  const rows = await listDecisions(rc.env.DB, user.id, rc.now - days * 86400);
-  return { days, events: rows.map(eventJson), summary: summarize(rows, days) };
+  const [{ prefs }, { events, told }] = await Promise.all([
+    loadAccount(rc.env.DB, user.id),
+    listDecisions(rc.env.DB, user.id, rc.now - days * 86400),
+  ]);
+  return {
+    days,
+    events: events.map(eventJson),
+    summary: summarize(told, days, prefs.schedule, houseTime(rc, prefs)),
+  };
 }
 
 /** The savings estimate needs the thermal data log only a self-hosted install keeps. */
