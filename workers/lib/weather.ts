@@ -44,7 +44,15 @@ const WIND_DIRECTIONS_DEG: Record<string, number> = {
 };
 
 /** The forecast could not be fetched or understood. `message` is safe to show. */
-export class WeatherError extends Error {}
+export class WeatherError extends Error {
+  constructor(
+    message: string,
+    /** The HTTP status, when the weather service answered with an error. */
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
 
 /** The grid cell NWS assigns to a point. */
 export interface NwsMetadata {
@@ -270,7 +278,7 @@ async function nwsGet(ctx: Ctx, url: string, what: "point" | "forecast" | "grid"
       );
     }
     if (response.status >= 400) {
-      throw new WeatherError(`The National Weather Service returned HTTP ${response.status}.`);
+      throw new WeatherError(`The National Weather Service returned HTTP ${response.status}.`, response.status);
     }
     return response;
   }
@@ -292,7 +300,12 @@ export async function resolvePoint(ctx: Ctx, latitude: number, longitude: number
   const key = `pt:${point}`;
   const cached = await cacheGet<NwsMetadata>(ctx, key);
   if (cached && typeof cached.forecast_hourly === "string") return cached;
+  return askForPoint(ctx, latitude, longitude);
+}
 
+/** Ask the weather service about a point, whatever the cache says, and remember the answer. */
+async function askForPoint(ctx: Ctx, latitude: number, longitude: number): Promise<NwsMetadata> {
+  const point = `${formatCoordinate(latitude)},${formatCoordinate(longitude)}`;
   const data = await nwsJson(ctx, `${NWS_BASE}/points/${point}`, "point");
   const props = data?.properties ?? {};
   if (typeof props.forecastHourly !== "string" || props.forecastHourly === "") {
@@ -303,8 +316,39 @@ export async function resolvePoint(ctx: Ctx, latitude: number, longitude: number
     grid_data: typeof props.forecastGridData === "string" ? props.forecastGridData : null,
     timezone: typeof props.timeZone === "string" ? props.timeZone : null,
   };
-  await cachePut(ctx, key, metadata, POINT_TTL_S);
+  await cachePut(ctx, `pt:${point}`, metadata, POINT_TTL_S);
   return metadata;
+}
+
+/** Drop what is remembered about a point. Its key says where someone lives. */
+export async function forgetPoint(ctx: Ctx, latitude: number, longitude: number): Promise<void> {
+  try {
+    await ctx.env.CACHE.delete(`pt:${formatCoordinate(latitude)},${formatCoordinate(longitude)}`);
+  } catch (error) {
+    console.warn(`cache delete failed: ${error instanceof Error ? error.name : "error"}`);
+  }
+}
+
+/**
+ * The hourly forecast for a point as NWS sends it, and the grid cell it
+ * came from. NWS redraws its grid now and then, and the old cell's address
+ * stops working while the cache still holds it, so a "not found" is worth
+ * one more question about the point.
+ */
+async function hourlyForecast(
+  ctx: Ctx,
+  latitude: number,
+  longitude: number,
+): Promise<{ metadata: NwsMetadata; data: any }> {
+  const metadata = await resolvePoint(ctx, latitude, longitude);
+  try {
+    return { metadata, data: await nwsJson(ctx, metadata.forecast_hourly, "forecast") };
+  } catch (error) {
+    if (!(error instanceof WeatherError) || error.status !== 404) throw error;
+    const fresh = await askForPoint(ctx, latitude, longitude);
+    if (fresh.forecast_hourly === metadata.forecast_hourly) throw error;
+    return { metadata: fresh, data: await nwsJson(ctx, fresh.forecast_hourly, "forecast") };
+  }
 }
 
 async function loadGusts(ctx: Ctx, cell: string, gridUrl: string, nowEpoch: number): Promise<GustSpan[]> {
@@ -343,8 +387,7 @@ export async function getForecast(
   let entry = await cacheGet<CachedForecast>(ctx, `wx:${cell}:${bucket}`);
   if (!entry || !Array.isArray(entry.hours)) {
     try {
-      const metadata = await resolvePoint(ctx, latitude, longitude);
-      const data = await nwsJson(ctx, metadata.forecast_hourly, "forecast");
+      const { metadata, data } = await hourlyForecast(ctx, latitude, longitude);
       entry = {
         hours: parseForecast(data, nowEpoch, hours),
         timezone: metadata.timezone,

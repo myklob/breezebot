@@ -4,7 +4,7 @@
  */
 import type { Ctx } from "./context";
 import { emailConfigured } from "./env";
-import { describeFetchError } from "./http";
+import { BudgetExceeded, describeFetchError } from "./http";
 
 const RESEND_URL = "https://api.resend.com/emails";
 
@@ -26,7 +26,10 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-/** Send one message. Throws EmailError; the message never names the recipient. */
+/**
+ * Send one message. Throws EmailError, whose message never names the
+ * recipient, or BudgetExceeded if this run has no requests left to send with.
+ */
 export async function sendEmail(ctx: Ctx, email: Email): Promise<void> {
   if (!emailConfigured(ctx.env)) throw new EmailError("email is not set up on this server");
   let response: Response;
@@ -46,6 +49,7 @@ export async function sendEmail(ctx: Ctx, email: Email): Promise<void> {
       }),
     });
   } catch (error) {
+    if (error instanceof BudgetExceeded) throw error;
     throw new EmailError(`the email service could not be reached (${describeFetchError(error)})`);
   }
   if (!response.ok) throw new EmailError(`the email service returned HTTP ${response.status}`);

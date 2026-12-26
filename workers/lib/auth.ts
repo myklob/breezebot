@@ -111,8 +111,13 @@ async function verifyIdToken(
   } catch (error) {
     // A bad token is the caller's problem. Not being able to fetch the
     // provider's keys is ours, and worth a different answer.
+    // jose reports an error page or an unreadable answer from the provider as
+    // a plain JOSEError, which has the generic code.
     const tokenProblem =
-      error instanceof joseErrors.JOSEError && !(error instanceof joseErrors.JWKSTimeout);
+      error instanceof joseErrors.JOSEError &&
+      error.code !== joseErrors.JOSEError.code &&
+      !(error instanceof joseErrors.JWKSTimeout) &&
+      !(error instanceof joseErrors.JWKSInvalid);
     if (tokenProblem) throw invalid;
     console.error(`could not fetch ${provider} signing keys: ${error instanceof Error ? error.name : "error"}`);
     throw new HttpError(502, `Could not reach ${label} to check the sign-in. Try again in a moment.`, "provider_unavailable");

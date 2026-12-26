@@ -73,6 +73,9 @@ export interface PollResult {
  */
 export async function pollUser(ctx: Ctx, row: PollRow, nowEpoch: number): Promise<PollResult> {
   const { prefs, state, user } = row;
+  // The first household of a run has the whole allowance. If that isn't
+  // enough for all its devices, waiting for the next run won't help.
+  const canWait = ctx.budget.used > 0;
   const snap = await takeSnapshot(ctx, prefs, state, { nowEpoch, airQuality: "gate" });
   const decision = snap.decision;
   const [notify, advanced] = advance(decision, snap.window_state, snap.now, {
@@ -88,12 +91,14 @@ export async function pollUser(ctx: Ctx, row: PollRow, nowEpoch: number): Promis
   let newState = advanced;
   let sent = false;
   if (notify && !appOnly) {
-    const result = await sendNotification(ctx, user, prefs.notifications, title, body, nowEpoch);
+    const result = await sendNotification(ctx, user, prefs.notifications, title, body, nowEpoch, canWait);
     sent = result.delivered.length > 0;
     if (result.goneEndpoints.length > 0) outcome.goneEndpoints = result.goneEndpoints;
     if (!sent) {
       console.warn(`poll: notification not delivered (${result.problems.length} channel problem(s))`);
       newState = snap.window_state;
+    } else if (result.skipped > 0) {
+      console.warn(`poll: ${result.skipped} device(s) or channel(s) not told: this run is out of outbound requests`);
     }
   }
   const told = notify && (sent || appOnly);
@@ -172,22 +177,29 @@ export async function runBatch(ctx: Ctx, nowEpoch: number): Promise<BatchResult>
       break;
     }
     try {
+      // Stamped before the poll, not after. Cloudflare ends a run that uses
+      // too much CPU on the spot, with nothing thrown and nothing saved. If
+      // that happens here it costs this household its turn; stamped after,
+      // the next run would start with the same household and end the same
+      // way, and nobody behind it would ever be polled.
+      await markPolled(ctx.env.DB, row.user.id, nowEpoch);
       const poll = await pollUser(ctx, row, nowEpoch);
       result.polled += 1;
       if (poll.sent) result.notified += 1;
     } catch (error) {
       if (error instanceof BudgetExceeded) {
+        // Not this household's fault: it keeps its place in the queue.
+        try {
+          await markPolled(ctx.env.DB, row.user.id, row.state.last_polled_at);
+        } catch {
+          // Then it waits one round like everyone else.
+        }
         result.deferred = rows.length - i;
         break;
       }
       result.failed += 1;
       // The id is a random UUID; nothing about the person goes in the log.
       console.error(`poll failed for user ${row.user.id}: ${safeErrorText(error)}`);
-      try {
-        await markPolled(ctx.env.DB, row.user.id, nowEpoch);
-      } catch {
-        // If even that fails the database is the problem, and the next run will say so.
-      }
     }
   }
   try {

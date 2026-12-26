@@ -265,16 +265,18 @@ Sessions are an HTTP-only, `Secure` cookie (`bb_session`), valid 30 days and
 renewed as it's used. Every state-changing request must carry
 `Content-Type: application/json` and, when the app is served from a
 different origin than the API, an `Origin` the Worker is configured to allow.
+Over plain `http://` anywhere but on this computer it is refused with `403`
+`https_required`.
 
 | Endpoint | Body | Result |
 |---|---|---|
 | `POST /auth/google` | `{"credential": "<Google ID token>"}` | session |
 | `POST /auth/apple` | `{"id_token": "<Apple ID token>", "nonce": "…", "name": "…"}` | session |
-| `POST /auth/magic-link/send` | `{"email": "…"}` | `{"ok": true}` — always, whether or not the address is known |
+| `POST /auth/magic-link/send` | `{"email": "…"}` | `{"ok": true}`, whether or not the address is known. `429` after 5 an hour from one network, or 15 in all, to the same address; `502` if the mail service fails |
 | `POST /auth/magic-link/verify` | `{"token": "…"}` | session |
 | `POST /auth/link` | `{"link_token": "…"}` (signed in) | attaches the pending sign-in method to this account |
 | `POST /auth/logout` | — | `{"ok": true}` |
-| `DELETE /api/account` | — | deletes the account and everything stored for it |
+| `DELETE /api/account` | — | deletes the account and everything stored for it (see "What is stored" in `DEPLOY.md`) |
 
 "session" means: sets the cookie and returns
 `{"ok": true, "user": {"id", "email", "name", "methods": […]}, "needs_onboarding": bool}`.

@@ -608,8 +608,8 @@ export async function savePollOutcome(
  * without it an account that fails every time would sit at the front of
  * the queue for good and take a place in every batch.
  */
-export async function markPolled(db: D1Database, userId: string, nowEpoch: number): Promise<void> {
-  await db.prepare("UPDATE user_state SET last_polled_at = ?2 WHERE user_id = ?1").bind(userId, nowEpoch).run();
+export async function markPolled(db: D1Database, userId: string, at: number | null): Promise<void> {
+  await db.prepare("UPDATE user_state SET last_polled_at = ?2 WHERE user_id = ?1").bind(userId, at).run();
 }
 
 export async function removeGoneSubscriptions(db: D1Database, userId: string, endpoints: string[]): Promise<void> {

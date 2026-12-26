@@ -145,7 +145,20 @@ export function allowedOrigins(env: Env): string[] {
     .filter((origin) => origin !== "" && origin !== "*");
 }
 
-/** Where the web app lives: APP_URL, or this Worker if it serves the app itself. */
+/**
+ * True for a request that came over plain http from somewhere other than
+ * this computer. A custom domain can still answer http. Signing in there
+ * can't work, because browsers won't keep the session cookie.
+ */
+export function isInsecure(url: URL): boolean {
+  return url.protocol === "http:" && !isLoopbackHost(url.hostname);
+}
+
+/**
+ * Where the web app lives: APP_URL, or this Worker if it serves the app
+ * itself. Always https, except on a local dev server: links that sign
+ * someone in are built from it.
+ */
 export function appUrl(env: Env, requestUrl: URL): string {
   const configured = clean(env.APP_URL);
   if (configured !== null) {
@@ -158,5 +171,5 @@ export function appUrl(env: Env, requestUrl: URL): string {
       // Fall through to our own origin rather than email a broken link.
     }
   }
-  return requestUrl.origin;
+  return isInsecure(requestUrl) ? `https://${requestUrl.host}` : requestUrl.origin;
 }

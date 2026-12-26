@@ -13,7 +13,7 @@ import { EmailError, sendEmail } from "./email";
 import { vapidKeys } from "./env";
 import { assertPublicHttpsUrl, BudgetExceeded, describeFetchError } from "./http";
 import type { Service, StoredNotifications } from "./preferences";
-import { sendWebPush } from "./webpush";
+import { sendWebPush, type PushTarget } from "./webpush";
 
 export interface SendResult {
   /** Channels that took the message. Empty means nobody was told. */
@@ -22,6 +22,8 @@ export interface SendResult {
   problems: string[];
   /** Push endpoints the push service says no longer exist. */
   goneEndpoints: string[];
+  /** Browsers and channels not tried because the run was out of requests. */
+  skipped: number;
 }
 
 /** A channel could not deliver. `message` is safe to show and to log. */
@@ -69,15 +71,14 @@ async function sendNtfy(ctx: Ctx, notifications: StoredNotifications, title: str
 
 async function sendPush(
   ctx: Ctx,
-  userId: string,
+  targets: PushTarget[],
   title: string,
   body: string,
   nowEpoch: number,
-  gone: string[],
+  result: SendResult,
 ): Promise<void> {
   const vapid = vapidKeys(ctx.env);
   if (vapid === null) throw new ChannelError("web push is not set up on this server");
-  const targets = await listPushSubscriptions(ctx.env.DB, userId);
   if (targets.length === 0) {
     throw new ChannelError("no browser has subscribed to push yet (open the app and enable notifications)");
   }
@@ -85,23 +86,24 @@ async function sendPush(
   // is what tapping it opens.
   const payload = JSON.stringify({ title, body, tag: "breezebot", url: "/" });
   let delivered = 0;
-  let outOfBudget = false;
+  let skipped = 0;
   for (const target of targets) {
     try {
       const status = await sendWebPush(ctx.fetch, target, payload, vapid, nowEpoch);
       if (status >= 200 && status < 300) delivered += 1;
-      else if (status === 404 || status === 410) gone.push(target.endpoint);
+      else if (status === 404 || status === 410) result.goneEndpoints.push(target.endpoint);
       else console.warn(`web push: push service returned HTTP ${status}`);
     } catch (error) {
       // One bad subscription must not stop the rest.
-      if (error instanceof BudgetExceeded) outOfBudget = true;
+      if (error instanceof BudgetExceeded) skipped += 1;
       else console.warn(`web push: ${describeFetchError(error)}`);
     }
   }
   if (delivered === 0) {
-    if (outOfBudget) throw new BudgetExceeded();
+    if (skipped > 0) throw new BudgetExceeded();
     throw new ChannelError("web push could not be delivered to any subscribed browser");
   }
+  result.skipped += skipped;
 }
 
 /**
@@ -111,6 +113,11 @@ async function sendPush(
  * is BudgetExceeded, thrown when nothing went out and the reason was that
  * this run had no outbound requests left, so the caller can leave the
  * user for the next run instead of treating it as a dead channel.
+ *
+ * With `canWait`, it is thrown before anything is sent if there aren't
+ * enough requests left for every device and channel. Telling the laptop
+ * now would count as having told the household, and the phone would never
+ * hear about it.
  */
 export async function sendNotification(
   ctx: Ctx,
@@ -119,12 +126,19 @@ export async function sendNotification(
   title: string,
   body: string,
   nowEpoch: number,
+  canWait = false,
 ): Promise<SendResult> {
-  const result: SendResult = { delivered: [], problems: [], goneEndpoints: [] };
+  const targets = notifications.services.includes("web_push")
+    ? await listPushSubscriptions(ctx.env.DB, user.id)
+    : [];
+  const needed = targets.length + notifications.services.filter((service) => service !== "web_push").length;
+  if (canWait && needed > ctx.budget.remaining) throw new BudgetExceeded();
+
+  const result: SendResult = { delivered: [], problems: [], goneEndpoints: [], skipped: 0 };
   let outOfBudget = false;
   for (const service of notifications.services) {
     try {
-      if (service === "web_push") await sendPush(ctx, user.id, title, body, nowEpoch, result.goneEndpoints);
+      if (service === "web_push") await sendPush(ctx, targets, title, body, nowEpoch, result);
       else if (service === "ntfy") await sendNtfy(ctx, notifications, title, body);
       else if (service === "email") await sendEmail(ctx, { to: user.email, subject: title, text: `${body}\n` });
       else continue;
@@ -132,6 +146,7 @@ export async function sendNotification(
     } catch (error) {
       if (error instanceof BudgetExceeded) {
         outOfBudget = true;
+        result.skipped += 1;
         result.problems.push(`${service}: skipped, ${error.message}`);
       } else if (error instanceof ChannelError || error instanceof EmailError) {
         result.problems.push(`${service}: ${error.message}`);

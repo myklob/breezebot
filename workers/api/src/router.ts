@@ -15,7 +15,7 @@
  */
 import { ValidationError } from "../../engine/models";
 import { makeCtx } from "../../lib/context";
-import { allowedOrigins, type Env } from "../../lib/env";
+import { allowedOrigins, isInsecure, type Env } from "../../lib/env";
 import { HttpError, json, readJsonObject, safeErrorText, type JsonObject } from "../../lib/http";
 import { readSession, SESSION_COOKIE, sessionCookie } from "../../lib/sessions";
 import { ROUTES } from "./handlers";
@@ -118,6 +118,10 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       }
       if (!trusted) {
         throw new HttpError(403, "This origin may not call the API.", "origin_not_allowed");
+      }
+      // Refused before the handler runs, so a sign-in link isn't used up.
+      if (isInsecure(url)) {
+        throw new HttpError(403, `Open https://${url.host} instead: this page isn't secure.`, "https_required");
       }
     }
     const now = Math.floor(Date.now() / 1000);
