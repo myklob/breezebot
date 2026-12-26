@@ -77,6 +77,7 @@ export const api = {
   pushUnsubscribe: (endpoint) => post("/api/push/unsubscribe", { endpoint }),
   testNotification: () => post("/api/notifications/test"),
   deleteAccount: () => request("DELETE", "/api/account"),
+  quit: () => post("/api/quit"),
   auth: {
     // A failed sign-in is an answer, not a lost session, so no 401 redirect.
     google: (credential) => post("/auth/google", { credential }, { quiet401: true }),

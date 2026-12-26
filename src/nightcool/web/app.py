@@ -17,6 +17,7 @@ either:
   POST /api/push/unsubscribe       remove one
   POST /api/notifications/test     send a test notification
   GET  /api/savings                thermal model + savings estimate
+  POST /api/quit                   stop the desktop app (refused elsewhere)
 
 The endpoints the first version of the app used (/api/state, /api/forecast,
 /api/schedule, /api/geocode, /api/vapid-public, /api/subscribe,
@@ -28,11 +29,12 @@ binds to loopback unless `web.host` says otherwise.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -351,7 +353,9 @@ def create_app(
     config_path: Path | None = None,
     provider: WeatherProvider | None = None,
     aqi_provider: AqiProvider | None = _AUTO,
+    on_quit: Callable[[], None] | None = None,
 ) -> FastAPI:
+    """Build the app. `on_quit` stops the program; without it, `/api/quit` is refused."""
     if isinstance(cfg, Runtime):
         rt = cfg
     else:
@@ -406,6 +410,7 @@ def create_app(
             "needs_onboarding": not rt.is_set_up,
             "version": __version__,
             "auth": {"methods": []},
+            "can_quit": on_quit is not None,
         }
 
     @app.get("/api/status")
@@ -605,6 +610,21 @@ def create_app(
             raise HTTPException(502, f"Could not send: {e}")
         return {"ok": True, "services": list(rt.cfg.notifications.services)}
 
+    @app.post("/api/quit")
+    def post_quit(request: Request) -> dict[str, Any]:
+        # Any website can make a browser POST a form to this computer, but
+        # not one with a JSON content type, so insist on that.
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(415, "Send this request as JSON.")
+        if on_quit is None:
+            raise HTTPException(
+                409, "This copy of BreezeBot runs as a service. Stop it where it was started."
+            )
+        logger.info("Quit from the web app")
+        on_quit()
+        return {"ok": True}
+
     @app.get("/api/savings")
     def get_savings() -> dict[str, Any]:
         path = rt.data_log_path
@@ -800,9 +820,29 @@ def run_server(
     cfg: AppConfig | ConfigStore | Runtime,
     state_path: Path | None = None,
     config_path: Path | None = None,
+    *,
+    can_quit: bool = False,
 ) -> None:
+    """Serve until stopped: by a signal or, with `can_quit`, from the web app."""
     import uvicorn
 
-    app = create_app(cfg, state_path, config_path=config_path)
+    if not can_quit:
+        app = create_app(cfg, state_path, config_path=config_path)
+        web = app.state.runtime.cfg.web
+        uvicorn.run(app, host=web.host, port=web.port, log_level="info")
+        return
+
+    def quit_server() -> None:
+        # The server notices on its next tick, after this request is answered.
+        server.should_exit = True
+
+    app = create_app(cfg, state_path, config_path=config_path, on_quit=quit_server)
     web = app.state.runtime.cfg.web
-    uvicorn.run(app, host=web.host, port=web.port, log_level="info")
+    # What uvicorn.run does, but keeping hold of the server so it can be stopped.
+    server = uvicorn.Server(uvicorn.Config(app, host=web.host, port=web.port, log_level="info"))
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        raise SystemExit(3)  # The same code uvicorn.run gives when it can't start.

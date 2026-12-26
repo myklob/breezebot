@@ -7,8 +7,9 @@
 Runs the given command the way a double-click would, except that it gets a
 throwaway data folder and is told not to open a browser. Passes when
 /healthz reports ok (and the expected version, if given), / returns the web
-app, and every file of the web app in this checkout (src/nightcool/web/static,
-all folders) comes back from the running copy unchanged.
+app, every file of the web app in this checkout (src/nightcool/web/static, all
+folders) comes back from the running copy unchanged, and the app then stops when
+told to quit from the web app.
 
 The release workflow runs this against every artifact before publishing,
 because a frozen build can import fine and still be missing a data file or a
@@ -158,6 +159,26 @@ def check(
     return problems
 
 
+def check_quit(base: str, process: subprocess.Popen, timeout: float = 20.0) -> list[str]:
+    """Quit the way a person does, from the web app. Returns the problems."""
+    request = urllib.request.Request(
+        f"{base}/api/quit", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+    except (urllib.error.URLError, OSError) as e:
+        return [f"POST /api/quit failed: {e}"]
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return [f"the app was still running {timeout:.0f}s after being told to quit"]
+    if code != 0:
+        return [f"the app exited with code {code} after being told to quit"]
+    print("ok: quit from the web app")
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
@@ -197,6 +218,8 @@ def main() -> int:
         process = subprocess.Popen(args.command, env=env, **group)
         try:
             problems = check(base, process, args.timeout, args.expect_version, args.static_dir)
+            if not problems:
+                problems = check_quit(base, process)
         finally:
             stop(process)
         if problems:

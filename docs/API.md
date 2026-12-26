@@ -36,7 +36,8 @@ Always 200, signed in or not.
     "methods": ["google", "apple", "magic_link"],
     "google_client_id": "…apps.googleusercontent.com",
     "apple_client_id": "app.breezebot.web"
-  }
+  },
+  "can_quit": false                 // self-hosted only: true in the desktop app
 }
 ```
 
