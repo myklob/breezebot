@@ -2,7 +2,8 @@
 
 Every channel implements `Notifier.send(title, body)`. `make_notifier()`
 builds whatever `notifications.services` lists; with more than one, a
-notification counts as delivered if any channel takes it.
+notification counts as delivered if any channel takes it. The console is a
+stand-in for having no channel, so next to a real one it doesn't count.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ __all__ = [
     "generate_vapid_keys",
     "make_notifier",
     "normalize_vapid_private_key",
+    "send_to_each",
 ]
 
 logger = logging.getLogger("nightcool.notifier")
@@ -43,7 +45,7 @@ class MultiNotifier(Notifier):
     """Fan one notification out to several channels.
 
     A channel that fails is logged and skipped; the send as a whole only
-    fails if nobody got the message.
+    fails if nobody got the message, and is then tried again next time.
     """
 
     name = "multi"
@@ -52,17 +54,40 @@ class MultiNotifier(Notifier):
         self.notifiers = list(notifiers)
 
     def send(self, title: str, body: str) -> None:
-        delivered = 0
-        problems: list[str] = []
-        for notifier in self.notifiers:
-            try:
-                notifier.send(title, body)
-                delivered += 1
-            except Exception as e:  # noqa: BLE001 — isolate channels from each other.
-                logger.warning("%s notification failed: %s", notifier.name, e)
-                problems.append(f"{notifier.name}: {e}")
+        delivered, problems = send_to_each(self, title, body)
         if not delivered:
             raise NotificationError("; ".join(problems) or "no notification channels configured")
+
+
+def send_to_each(notifier: Notifier, title: str, body: str) -> tuple[list[str], list[str]]:
+    """Send on every channel of `notifier`. Returns the names of those that
+    took it, and what went wrong with the others."""
+    channels = notifier.notifiers if isinstance(notifier, MultiNotifier) else [notifier]
+    delivered: list[str] = []
+    problems: list[str] = []
+    for channel in channels:
+        try:
+            channel.send(title, body)
+            delivered.append(channel.name)
+        except Exception as e:  # noqa: BLE001 — isolate channels from each other.
+            logger.warning("%s notification failed: %s", channel.name, e)
+            problems.append(f"{channel.name}: {e}")
+    if problems and all(name == ConsoleNotifier.name for name in delivered):
+        # Printing to the log always works. Nobody was told anything.
+        delivered = []
+    return delivered, problems
+
+
+class _Unusable(Notifier):
+    """Stands in for a channel whose settings are incomplete, so that it
+    fails on its own instead of taking the others down with it."""
+
+    def __init__(self, name: str, reason: str) -> None:
+        self.name = name
+        self.reason = reason
+
+    def send(self, title: str, body: str) -> None:
+        raise NotificationError(self.reason)
 
 
 def _build_one(
@@ -107,10 +132,22 @@ def make_notifier(
     state_path: Path | None = None,
     subscription_loader: Callable[[], list[dict[str, Any]]] | None = None,
     prune_subscription: Callable[[str], None] | None = None,
+    strict: bool = True,
 ) -> Notifier:
-    """Construct the notifier(s) named in config, validating required fields."""
-    built = [
-        _build_one(service, cfg, state_path, subscription_loader, prune_subscription)
-        for service in (cfg.services or ["console"])
-    ]
+    """Construct the notifier(s) named in config.
+
+    A channel with required settings missing raises ValueError. With
+    `strict=False` it only fails when something is sent, so the channels
+    that are complete go on working.
+    """
+    built: list[Notifier] = []
+    for service in cfg.services or ["console"]:
+        try:
+            built.append(
+                _build_one(service, cfg, state_path, subscription_loader, prune_subscription)
+            )
+        except ValueError as e:
+            if strict:
+                raise
+            built.append(_Unusable(service, str(e)))
     return built[0] if len(built) == 1 else MultiNotifier(built)

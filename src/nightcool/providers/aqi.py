@@ -69,9 +69,15 @@ AQI_CATEGORIES: tuple[tuple[float, str], ...] = (
 )
 
 
+# httpx logs every request's full URL at INFO. Among those URLs are the ntfy
+# topic, which is as good as a password, and the street address being looked
+# up. Logs get pasted into bug reports, so leave the lines out.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
 class _HideKeyedUrls(logging.Filter):
-    """httpx logs every request's full URL at INFO, and AirNow's URL carries
-    the API key. Keep those lines out of the daemon's log."""
+    """For anyone who turns those lines back on: AirNow's URL carries the
+    API key. Never log that one."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         return "API_KEY=" not in record.getMessage()

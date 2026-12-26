@@ -423,21 +423,28 @@ def test_error_messages_name_the_service():
             provider.current(*DENVER_LATLON)
 
 
-def test_a_successful_airnow_request_leaves_no_key_in_the_log(caplog):
-    """httpx logs each request URL at INFO, which is the level the daemon
-    runs at — and AirNow takes its key in the URL."""
+def test_request_addresses_stay_out_of_the_log(caplog):
+    """httpx logs each request URL at INFO, the level the daemon runs at.
+    One of those URLs is the ntfy topic, another the street address."""
+    open_meteo = OpenMeteoAqiProvider(client=mock_client(respond_with(open_meteo_payload(42))))
+    with caplog.at_level(logging.INFO):
+        open_meteo.current(*DENVER_LATLON)
+    assert caplog.text == ""
+
+
+def test_even_with_request_logging_on_the_airnow_key_is_left_out(caplog):
     airnow = AirNowProvider(
         AIRNOW_KEY, client=mock_client(respond_with(airnow_payload(("PM2.5", 42))))
     )
     open_meteo = OpenMeteoAqiProvider(client=mock_client(respond_with(open_meteo_payload(42))))
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO, logger="httpx"):
         assert airnow.current(*DENVER_LATLON).aqi == 42
         assert open_meteo.current(*DENVER_LATLON).aqi == 42
 
     assert AIRNOW_KEY not in caplog.text
     assert "API_KEY" not in caplog.text
-    # Only the keyed URL is kept out; other request logging is untouched.
+    # Only the keyed URL is kept out for someone who asked for the others.
     assert OPEN_METEO_HOST in caplog.text
 
 

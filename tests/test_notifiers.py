@@ -31,6 +31,7 @@ from nightcool.notifiers import (
     generate_vapid_keys,
     make_notifier,
     normalize_vapid_private_key,
+    send_to_each,
 )
 from nightcool.state import add_subscription, write_state
 
@@ -143,7 +144,10 @@ class PushService:
 
     def post(self, endpoint: str, **kwargs: Any) -> Any:
         headers = {str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()}
-        self.posts.append({"endpoint": endpoint, "headers": headers, "data": kwargs.get("data")})
+        self.posts.append({
+            "endpoint": endpoint, "headers": headers, "data": kwargs.get("data"),
+            "timeout": kwargs.get("timeout"),
+        })
         status = self.status_for.get(endpoint, 201)
 
         class Response:
@@ -366,7 +370,41 @@ def test_web_push_keeps_going_after_one_bad_subscription(push_service, tmp_path,
         notifier.send("Open the windows", "Cool air.")
 
     assert push_service.endpoints == [phone.endpoint, laptop.endpoint]
-    assert "garbled" in caplog.text and "no-keys" in caplog.text
+    assert caplog.text.count("web push failed for push.example.com") == 2
+    # The rest of the address is what lets someone push to that browser.
+    assert "/send/" not in caplog.text
+
+
+def test_web_push_does_not_wait_forever_for_an_answer(push_service, tmp_path):
+    """The poll loop is waiting on it, and with it every other channel."""
+    phone = Browser("phone")
+    WebPushNotifier(
+        web_push_config(), tmp_path / "state.json", subscription_loader=lambda: [phone.subscription]
+    ).send("Open the windows", "Cool air.")
+    assert push_service.posts[0]["timeout"] == 10.0
+
+
+def test_web_push_connection_errors_are_logged_without_the_subscription(
+    push_service, tmp_path, monkeypatch, caplog
+):
+    import requests
+
+    phone = Browser("phone")
+
+    def refused(endpoint: str, **kwargs: Any) -> Any:
+        raise requests.ConnectionError(
+            "HTTPSConnectionPool(host='push.example.com', port=443): Max retries exceeded "
+            "with url: /send/phone (Caused by NewConnectionError)"
+        )
+
+    monkeypatch.setattr(requests, "post", refused)
+    notifier = WebPushNotifier(
+        web_push_config(), tmp_path / "state.json", subscription_loader=lambda: [phone.subscription]
+    )
+    with pytest.raises(NotificationError):
+        notifier.send("Open the windows", "Cool air.")
+    assert "Max retries exceeded" in caplog.text
+    assert "/send/phone" not in caplog.text
 
 
 def test_web_push_raises_when_nothing_was_delivered(push_service, tmp_path):
@@ -470,8 +508,10 @@ def test_ntfy_title_with_non_ascii_window_names_is_sent(fake_http, title):
 
 def test_ntfy_failure_raises(fake_http):
     fake_http.handler = lambda request: httpx.Response(507, text="topic full")
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(NotificationError) as excinfo:
         NtfyNotifier("my-topic").send("Open the windows", "Cool air.")
+    # Whoever knows the topic can read along, so it stays out of the message.
+    assert str(excinfo.value) == "the ntfy server returned HTTP 507"
 
 
 # ---- Pushover ---------------------------------------------------------------------------------
@@ -660,6 +700,31 @@ def test_multi_raises_only_when_nobody_got_the_message():
     assert "email: push service is down" in str(excinfo.value)
 
 
+def test_the_console_does_not_count_next_to_a_channel_that_failed(capsys):
+    """Printing to the log always works, but nobody was told, so the daemon
+    has to try again."""
+    phone = RecordingNotifier(failures=1)
+    multi = MultiNotifier([ConsoleNotifier(), phone])
+    with pytest.raises(NotificationError, match="push service is down"):
+        multi.send("Open the windows", "Cool air.")
+    multi.send("Open the windows", "Cool air.")
+    assert phone.titles == ["Open the windows"]
+
+
+def test_send_to_each_says_who_took_it_and_who_did_not(capsys):
+    phone, mail = RecordingNotifier(), RecordingNotifier(failures=1)
+    phone.name, mail.name = "ntfy", "email"
+    assert send_to_each(MultiNotifier([phone, mail]), "Test", "Hello") == (
+        ["ntfy"], ["email: push service is down"]
+    )
+    assert send_to_each(phone, "Test", "Hello") == (["ntfy"], [])
+    assert send_to_each(ConsoleNotifier(), "Test", "Hello") == (["console"], [])
+    mail.failures = 1
+    assert send_to_each(MultiNotifier([ConsoleNotifier(), mail]), "Test", "Hello") == (
+        [], ["email: push service is down"]
+    )
+
+
 def test_multi_with_no_channels_raises():
     with pytest.raises(NotificationError, match="no notification channels"):
         MultiNotifier([]).send("Open the windows", "Cool air.")
@@ -724,8 +789,22 @@ def test_web_push_notifier_gets_the_loader_and_pruner(push_service, tmp_path):
         subscription_loader=lambda: [gone.subscription],
         prune_subscription=pruned.append,
     )
-    notifier.send("Open the windows", "Cool air.")   # The console still took it.
+    with pytest.raises(NotificationError):      # The console alone tells nobody.
+        notifier.send("Open the windows", "Cool air.")
     assert pruned == [gone.endpoint]
+
+
+def test_a_channel_with_settings_missing_does_not_take_the_others_down(fake_http, tmp_path):
+    fake_http.handler = lambda request: httpx.Response(200)
+    cfg = NotificationConfig(services=["email", "ntfy"], ntfy_topic="t")
+    with pytest.raises(ValueError, match="email section required"):
+        make_notifier(cfg)
+    notifier = make_notifier(cfg, strict=False)
+    notifier.send("Open the windows", "Cool air.")
+    assert [r.url.path for r in fake_http.requests] == ["/t"]
+    assert send_to_each(notifier, "Test", "Hello") == (
+        ["ntfy"], ["email: notifications.email section required for the email channel"]
+    )
 
 
 @pytest.mark.parametrize(

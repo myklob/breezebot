@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import httpx
 
-from .base import HTTP_TIMEOUT_S, Notifier
+from .base import HTTP_TIMEOUT_S, NotificationError, Notifier
 
 
 class NtfyNotifier(Notifier):
@@ -23,7 +23,10 @@ class NtfyNotifier(Notifier):
             headers={"Title": _header_safe(title), "Tags": "house"},
             timeout=HTTP_TIMEOUT_S,
         )
-        r.raise_for_status()
+        if not r.is_success:
+            # Not raise_for_status(): its message has the topic in it, and
+            # whoever knows the topic can read along.
+            raise NotificationError(f"the ntfy server returned HTTP {r.status_code}")
 
 
 def _header_safe(text: str) -> str:
