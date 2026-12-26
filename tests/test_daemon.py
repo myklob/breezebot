@@ -15,6 +15,7 @@ from nightcool.config import (
     AppConfig,
     Exposure,
     GatingConfig,
+    IndoorTempConfig,
     NotificationConfig,
     Prefs,
     WarningPrefs,
@@ -842,3 +843,58 @@ def test_an_outage_at_noon_does_not_bring_an_open_to_an_empty_house(make_house):
     house.weather.error = None
     house.poll(at=tuesday(10, 15))
     assert house.titles == ["Open the windows"]
+
+
+# ---- things around the house that break -----------------------------------------------------
+
+
+def test_a_full_disk_does_not_repeat_the_message(make_house, monkeypatch, tmp_path):
+    import nightcool.state as state_module
+
+    # With a sensor there is nothing else to save that would bring this along.
+    sensor = tmp_path / "indoor.txt"
+    sensor.write_text("76", encoding="utf-8")
+    at_home = make_house(make_config(
+        indoor_temp=IndoorTempConfig(source="sensor_file", sensor_file_path=sensor)
+    ))
+    real = state_module.write_atomically
+
+    def full(path, text):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(state_module, "write_atomically", full)
+    for _ in range(4):
+        at_home.poll(after=15)
+    assert at_home.titles == ["Open the windows"]
+
+    monkeypatch.setattr(state_module, "write_atomically", real)
+    at_home.poll(after=15)
+    assert at_home.state["last_action"] == "open"       # Caught up, so a restart is safe again.
+    assert at_home.titles == ["Open the windows"]
+
+
+def test_one_missed_sensor_reading_sends_nothing(make_runtime, clock, tmp_path):
+    path = tmp_path / "indoor.txt"
+    path.write_text("78", encoding="utf-8")
+    cfg = make_config(indoor_temp=IndoorTempConfig(
+        source="sensor_file", sensor_file_path=path, manual_default_f=68.0
+    ))
+    weather = ScriptedWeather(steady_hours(clock.now, 70.0))
+    rt, notifier = make_runtime(cfg, weather=weather), RecordingNotifier()
+    run_once(rt, notifier=notifier)
+    path.unlink()
+    clock.advance(minutes=15)
+    run_once(rt, notifier=notifier)
+    path.write_text("78", encoding="utf-8")
+    clock.advance(minutes=15)
+    run_once(rt, notifier=notifier)
+    assert notifier.titles == ["Open the windows"]
+
+
+def test_a_data_log_made_by_root_goes_to_the_owner_of_the_folder(make_house, monkeypatch):
+    handed_over = []
+    monkeypatch.setattr(daemon, "hand_over", handed_over.append)
+    at_home = make_house()
+    at_home.poll()
+    at_home.poll(after=15)
+    assert handed_over == [at_home.rt.data_log_path]        # Once, when it was new.

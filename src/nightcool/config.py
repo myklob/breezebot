@@ -7,8 +7,7 @@ windows) live in `models.py` and are re-exported here.
 """
 from __future__ import annotations
 
-import os
-import tempfile
+import re
 import threading
 from enum import Enum
 from pathlib import Path
@@ -17,8 +16,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from datetime import time
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+from .files import write_atomically
 from .models import (
     WEEKDAY_KEYS,
     ComfortFloor,
@@ -39,6 +39,7 @@ __all__ = [
     "AqiProviderKind",
     "BLESensorConfig",
     "ComfortFloor",
+    "ConfigFileError",
     "ConfigStore",
     "DailySchedule",
     "DaySchedule",
@@ -58,6 +59,7 @@ __all__ = [
     "WebPushConfig",
     "WebServerConfig",
     "Window",
+    "describe_validation_error",
     "dump_config",
     "load_config",
     "save_config",
@@ -146,10 +148,15 @@ class IndoorTempConfig(BaseModel):
     `sensor_file`: read a single float (°F) from the configured path.
     `nest`: poll Google SDM API for the configured device.
     `ble`: read the cache file maintained by a separate BLE reader.
+
+    When the source can't be read, the last temperature entered by hand is
+    used, and `manual_default_f` if there isn't one. A file that hasn't been
+    written for `max_age_hours` counts as unreadable; 0 means it never does.
     """
 
     source: IndoorSourceKind = IndoorSourceKind.MANUAL
     manual_default_f: float = 71.0
+    max_age_hours: float = Field(default=12.0, ge=0)
     sensor_file_path: Path | None = None
     nest: NestConfig | None = None
     ble: BLESensorConfig | None = None
@@ -229,6 +236,9 @@ class WebServerConfig(BaseModel):
     # Only for a frontend served from somewhere else (e.g. a static host)
     # that should be allowed to call this API from the browser.
     cors_origins: list[str] = Field(default_factory=list)
+    # Names this server answers to, besides its IP address, `localhost` and
+    # local names like `raspberrypi.local`. Needed behind a reverse proxy.
+    allowed_hosts: list[str] = Field(default_factory=list)
 
 
 class AppConfig(BaseModel):
@@ -287,11 +297,28 @@ class AppConfig(BaseModel):
         return self
 
 
+class _Loader(yaml.SafeLoader):
+    """Safe YAML, minus one surprise: YAML reads a bare `7:30` as a base-60
+    number, 450. In this file it can only be a time, so leave it as text."""
+
+
+_INT_TAG = "tag:yaml.org,2002:int"
+_Loader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag != _INT_TAG]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_Loader.add_implicit_resolver(
+    _INT_TAG,
+    re.compile(r"^(?:[-+]?0b[01_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+)$"),
+    list("-+0123456789"),
+)
+
+
 def load_config(path: Path) -> AppConfig:
     """Load and validate config.yaml from disk."""
     with Path(path).open("r", encoding="utf-8") as f:
         try:
-            raw = yaml.safe_load(f)
+            raw = yaml.load(f, Loader=_Loader)  # noqa: S506 - a SafeLoader.
         except yaml.YAMLError as e:
             # One line: this is shown as a CLI error and in the app's problem list.
             raise ValueError(f"{path} is not valid YAML: {' '.join(str(e).split())}") from e
@@ -306,26 +333,24 @@ def dump_config(cfg: AppConfig) -> str:
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Write `text` to `path` via a temp file + rename, so a crash mid-write
-    can't leave a half-written file behind."""
-    path = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def save_config(path: Path, cfg: AppConfig) -> None:
     """Atomically write `cfg` to `path` as YAML. Comments are not preserved."""
-    _atomic_write_text(Path(path), dump_config(cfg))
+    write_atomically(Path(path), dump_config(cfg))
+
+
+def describe_validation_error(e: ValidationError) -> str:
+    """Which settings are wrong and why, without the values: one of them may
+    be a password, and this text is logged and shown in the app."""
+    parts = []
+    for error in e.errors():
+        where = ".".join(str(p) for p in error.get("loc", ()))
+        message = error["msg"].removeprefix("Value error, ")
+        parts.append(f"{where}: {message}" if where else message)
+    return "; ".join(parts)
+
+
+class ConfigFileError(RuntimeError):
+    """config.yaml has a mistake in it, so it must not be written over."""
 
 
 class ConfigStore:
@@ -388,6 +413,8 @@ class ConfigStore:
                 try:
                     self._adopt(load_config(self._path))  # type: ignore[arg-type]
                     self.last_error = None
+                except ValidationError as e:
+                    self.last_error = f"{self._path}: {describe_validation_error(e)}"
                 except Exception as e:  # noqa: BLE001 — any bad edit must not kill us.
                     self.last_error = f"{self._path}: {e}"
             return self._cfg
@@ -398,11 +425,20 @@ class ConfigStore:
         Raises pydantic's ValidationError (nothing is changed) if the result
         is not a valid config. With `persist=True` and no backing file,
         raises RuntimeError.
+
+        Raises ConfigFileError if someone's edit of the file has a mistake
+        in it. What's in memory is older than that edit, so saving it would
+        throw their work away.
         """
         with self._lock:
             if persist and self._path is None:
                 raise RuntimeError("no config file to persist to")
             current = self.get()
+            if persist and self.last_error is not None:
+                raise ConfigFileError(
+                    "Nothing was saved, because the config file has a mistake in it that "
+                    f"needs fixing first. {self.last_error}"
+                )
             draft = current.model_copy(deep=True)
             mutate(draft)
             fresh = AppConfig.model_validate(draft.model_dump())

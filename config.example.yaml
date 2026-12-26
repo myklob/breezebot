@@ -61,6 +61,8 @@ gating:
 indoor_temp:
   source: manual              # manual | sensor_file | nest | ble
   manual_default_f: 72        # Used until you enter a reading.
+  max_age_hours: 12           # Stop using a sensor file nobody has written to for
+                              # this long. 0 if yours only writes changes.
   # sensor_file_path: "/var/lib/breezebot/indoor.tempf"   # a file holding one number, °F
   # nest:                     # Google Smart Device Management
   #   project_id: ""
@@ -106,4 +108,5 @@ web:
                               # There is no login: trusted networks only.
   port: 8765
   data_log_path: "data_log.sqlite"
+  # allowed_hosts: ["breezebot.example.com"]    # the name you use, if behind a reverse proxy
   # cors_origins: ["https://app.example.com"]   # only if the web app is hosted elsewhere

@@ -14,12 +14,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
+
+from .files import hand_over, write_atomically
 
 
 logger = logging.getLogger("nightcool.state")
@@ -54,18 +55,7 @@ def write_state(path: Path, state: dict[str, Any]) -> None:
     """Atomically overwrite the state file (write-to-temp then rename)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(state, indent=2, default=str)
-    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".state.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-        os.replace(tmp, p)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    write_atomically(p, json.dumps(state, indent=2, default=str))
 
 
 @contextmanager
@@ -73,7 +63,10 @@ def _locked(path: Path) -> Iterator[None]:
     """Hold an exclusive cross-process lock for `path` (via `<path>.lock`)."""
     lock_path = path.with_name(path.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not lock_path.exists()
     with _process_lock, open(lock_path, "a+b") as handle:
+        if is_new:
+            hand_over(lock_path)
         if os.name == "nt":  # pragma: no cover — exercised on Windows only.
             import msvcrt
 

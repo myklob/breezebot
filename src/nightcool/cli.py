@@ -11,10 +11,19 @@ import typer
 from pydantic import ValidationError
 
 from . import __version__
-from .config import WEEKDAY_KEYS, AppConfig, ConfigStore, Location, load_config
+from .config import (
+    WEEKDAY_KEYS,
+    AppConfig,
+    ConfigStore,
+    Location,
+    describe_validation_error,
+    load_config,
+)
 from .daemon import run_daemon, run_once, start_background_daemon
 from .engine import format_notification
-from .notifiers import generate_vapid_keys
+from .files import write_atomically
+from .models import pad_hour
+from .notifiers import generate_vapid_keys, send_to_each
 from .paths import default_config_path, default_state_path
 from .presets import DEFAULT_PRESET, PRESETS, apply_preset, get_preset
 from .providers.geocode import GeocodeError, geocode as do_geocode
@@ -53,9 +62,7 @@ def friendly_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return fn(*args, **kwargs)
         except ValidationError as e:
-            first = e.errors()[0]
-            where = ".".join(str(p) for p in first.get("loc", ()))
-            raise _fail(f"config: {where}: {first.get('msg')}")
+            raise _fail(f"config: {describe_validation_error(e)}")
         except (WeatherError, GeocodeError, SetupRequired) as e:
             raise _fail(str(e))
         except KeyError as e:
@@ -96,7 +103,7 @@ def _app_runtime(config: Optional[Path], state: Optional[Path]) -> Runtime:
     path = _config_path(config)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(render_starter_config(DEFAULT_PRESET), encoding="utf-8")
+        write_atomically(path, render_starter_config(DEFAULT_PRESET))
         typer.echo(f"No config yet, so a starter one was written to {path}.")
         typer.echo("Finish setting up in the browser.")
     return _runtime(config, state)
@@ -232,7 +239,7 @@ def init(
         raise _fail(f"{path} already exists. Use --force to overwrite it.")
     text = render_starter_config(preset, address)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    write_atomically(path, text)
     load_config(path)  # Fail loudly now if the template ever drifts.
     chosen = get_preset(preset)
     typer.echo(f"Wrote {path} using the {chosen.name!r} preset ({chosen.tagline}).")
@@ -373,11 +380,13 @@ def test_notify(
 ) -> None:
     """Send a test notification through the configured channel(s)."""
     rt = _runtime(config, state)
-    try:
-        rt.notifier().send("BreezeBot test", "If you can read this, notifications are working.")
-    except Exception as e:  # noqa: BLE001 — show whatever the channel reported.
-        raise _fail(f"Could not send: {e}")
-    typer.echo(f"Sent via {', '.join(rt.cfg.notifications.services)}.")
+    delivered, problems = send_to_each(
+        rt.notifier(), "BreezeBot test", "If you can read this, notifications are working."
+    )
+    if delivered:
+        typer.echo(f"Sent via {', '.join(delivered)}.")
+    if problems:
+        raise _fail(f"Could not send: {'; '.join(problems)}")
 
 
 def _open_browser_later(url: str) -> None:
@@ -470,18 +479,25 @@ def geocode(
         typer.echo(f"Wrote the location into {config}.")
 
 
+def _days(day: str) -> tuple[str, ...]:
+    """The days meant by `mon`, `weekdays` or `all`."""
+    days = {"weekdays": WEEKDAY_KEYS[:5], "all": WEEKDAY_KEYS}.get(day, (day,))
+    if days[0] not in WEEKDAY_KEYS:
+        raise typer.BadParameter(
+            f"unknown day {day!r}; pick from {', '.join(WEEKDAY_KEYS)}, 'weekdays' or 'all'"
+        )
+    return days
+
+
 @app.command("set-target")
 @friendly_errors
 def set_target(
-    day: str = typer.Argument(..., help="mon/tue/wed/thu/fri/sat/sun, or 'all'"),
+    day: str = typer.Argument(..., help="mon/tue/wed/thu/fri/sat/sun, 'weekdays' or 'all'"),
     target_f: float = typer.Argument(..., help="Desired indoor temperature in °F"),
     config: Optional[Path] = ConfigOption,
 ) -> None:
-    """Set the target indoor temperature for a day (or all days)."""
-    days = WEEKDAY_KEYS if day == "all" else (day,)
-    for d in days:
-        if d not in WEEKDAY_KEYS:
-            raise typer.BadParameter(f"unknown day {d!r}; pick from {WEEKDAY_KEYS} or 'all'")
+    """Set the target indoor temperature for a day, the weekdays or all days."""
+    days = _days(day)
 
     def change(cfg: AppConfig) -> None:
         for d in days:
@@ -501,15 +517,11 @@ def set_leave_time(
     config: Optional[Path] = ConfigOption,
 ) -> None:
     """Set your typical departure time for a day so CLOSE pings know when to back off."""
-    groups = {"weekdays": WEEKDAY_KEYS[:5], "all": WEEKDAY_KEYS}
-    days = groups.get(day, (day,))
-    for d in days:
-        if d not in WEEKDAY_KEYS:
-            raise typer.BadParameter(f"unknown day {d!r}")
+    days = _days(day)
     at_home = leave_at.lower() == "home"
     if not at_home:
         try:
-            leave = time.fromisoformat(leave_at)
+            leave = time.fromisoformat(pad_hour(leave_at))
         except ValueError:
             raise typer.BadParameter(f'invalid time {leave_at!r}; expected "HH:MM" or "home"')
 

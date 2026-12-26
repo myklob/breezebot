@@ -12,11 +12,39 @@ from __future__ import annotations
 
 from datetime import time
 from enum import Enum
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 
 WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def pad_hour(value: Any) -> Any:
+    """`7:30` as `07:30`; anything else as it was."""
+    if isinstance(value, str) and value.strip()[1:2] == ":":
+        return "0" + value.strip()
+    return value
+
+
+def _as_written(value: Any) -> Any:
+    if isinstance(value, (int, float)):
+        # Taken as seconds since midnight otherwise, which nobody means.
+        raise ValueError('write the time as "HH:MM", for example "07:30"')
+    return pad_hour(value)
+
+
+# A time on the house's own clock, so never one with a time zone attached.
+ClockTime = Annotated[
+    time, BeforeValidator(_as_written), AfterValidator(lambda t: t.replace(tzinfo=None))
+]
 
 
 class Exposure(str, Enum):
@@ -73,7 +101,7 @@ class DaySchedule(BaseModel):
     """
 
     target_f: float = Field(default=65.0, ge=40, le=100)
-    leave_at: time | None = None
+    leave_at: ClockTime | None = None
     home_all_day: bool = False
 
 
@@ -116,10 +144,10 @@ class Prefs(BaseModel):
     """Hard floor on outdoor temperature regardless of indoor temp;
     nobody wants air this cold blowing in."""
 
-    quiet_hours_start: time = time(22, 30)
+    quiet_hours_start: ClockTime = time(22, 30)
     """Suppress OPEN notifications after this local time."""
 
-    quiet_hours_end: time = time(6, 0)
+    quiet_hours_end: ClockTime = time(6, 0)
     """Resume OPEN notifications after this local time."""
 
 

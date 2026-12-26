@@ -1904,3 +1904,153 @@ def test_the_history_summary_counts_more_than_the_list_shows(make_app, clock):
         "days": 365, "open_notifications": 300, "close_notifications": 300,
         "nights_with_cooling": 300, "open_hours": 1200.0,
     }
+
+
+# ---- who may use an app without a login -----------------------------------------------------
+
+
+@pytest.mark.parametrize("host", [
+    "localhost:8765", "127.0.0.1:8765", "192.168.1.20:8765", "[::1]:8765", "[fe80::1%25eth0]:8765",
+    "raspberrypi:8765", "raspberrypi.local", "PI.LAN", "pi.home.arpa:8765", "app.localhost", "",
+])
+def test_the_app_answers_to_local_names(make_app, host):
+    client, _ = make_app()
+    assert client.get("/api/preferences", headers={"Host": host}).status_code == 200
+
+
+@pytest.mark.parametrize("host", [
+    "attacker.example", "attacker.example:8765", "192.168.1.20.attacker.example",
+    "localhost.attacker.example",
+])
+def test_a_website_cannot_borrow_the_app_through_its_own_name(make_app, config_path, host):
+    client, _ = make_app()
+    before = config_path.read_bytes()
+    for method, path in (("GET", "/api/preferences"), ("GET", "/"), ("PUT", "/api/preferences")):
+        response = client.request(
+            method, path, headers={"Host": host, "Content-Type": "application/json"},
+            content=b'{"prefs": {"hysteresis_f": 9}}' if method == "PUT" else None,
+        )
+        assert response.status_code == 403
+        name = host.partition(":")[0]
+        assert f'allowed_hosts: ["{name}"]' in response.json()["detail"]
+    assert config_path.read_bytes() == before
+
+
+def test_a_name_from_the_config_is_answered(make_app):
+    client, rt = make_app()
+    ask = lambda: client.get("/api/session", headers={"Host": "breeze.example.com"}).status_code  # noqa: E731
+    assert ask() == 403
+    rt.store.update(lambda cfg: setattr(cfg.web, "allowed_hosts", ["Breeze.example.com"]))
+    assert ask() == 200     # Without a restart.
+
+
+def test_this_computers_own_name_is_answered(make_app, monkeypatch):
+    monkeypatch.setattr("nightcool.web.guard.socket.gethostname", lambda: "Office.Corp.example")
+    client, _ = make_app()
+    assert client.get("/api/session", headers={"Host": "office.corp.example:8765"}).status_code == 200
+
+
+def test_another_website_cannot_press_the_buttons(make_app, capsys):
+    client, _ = make_app()
+    elsewhere = {"Origin": "https://attacker.example"}
+    for origin in ("https://attacker.example", "null"):
+        response = client.post("/api/notifications/test", headers={"Origin": origin})
+        assert response.status_code == 403
+    assert capsys.readouterr().out == ""
+
+    # The app itself, also behind a proxy that changes the Host header: it always sends JSON.
+    assert client.post("/api/notifications/test", headers={"Origin": "http://testserver"}).status_code == 200
+    assert client.post("/api/notifications/test", headers=elsewhere, json={}).status_code == 200
+
+
+def test_a_frontend_hosted_elsewhere_still_works(make_app):
+    cfg = make_config(web=WebServerConfig(cors_origins=["https://app.example.com"]))
+    client, _ = make_app(cfg)
+    headers = {"Origin": "https://app.example.com"}
+    response = client.post("/api/notifications/test", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "https://app.example.com"
+
+
+# ---- upgrades, broken files and broken channels ------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/", "/js/main.js", "/css/app.css", "/static/js/main.js"])
+def test_browsers_check_for_a_newer_version_of_the_app(make_app, path):
+    client, _ = make_app()
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    again = client.get(path, headers={"If-None-Match": response.headers["etag"]})
+    assert again.status_code == 304     # So checking costs next to nothing.
+
+
+@pytest.mark.parametrize("save", [
+    lambda c: c.put("/api/preferences", json={"prefs": {"hysteresis_f": 4}}),
+    lambda c: c.post("/api/schedule/mon", json={"target_f": 70}),
+    lambda c: c.post("/api/geocode", json={"address": "1 Main St"}),
+], ids=["preferences", "schedule", "geocode"])
+def test_saving_does_not_throw_away_an_edit_with_a_typo(make_app, config_path, fake_http, save):
+    fake_http.handler = internet()
+    client, _ = make_app()
+    broken = config_path.read_text() + "\nnonsense: [unclosed\n"
+    config_path.write_text(broken)
+    stamp = config_path.stat().st_mtime_ns + 5_000_000_000
+    os.utime(config_path, ns=(stamp, stamp))
+
+    response = save(client)
+
+    assert response.status_code == 409
+    assert "Nothing was saved" in response.json()["detail"]
+    assert config_path.read_text() == broken
+
+
+def test_a_save_that_cannot_be_written_says_so(make_app, monkeypatch):
+    client, rt = make_app()
+
+    def full(path, text):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("nightcool.config.write_atomically", full)
+    client = TestClient(client.app, raise_server_exceptions=False)
+    response = put(client, {"prefs": {"hysteresis_f": 4}})
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "BreezeBot can't read or write its own files: No space left on device."
+    }
+    assert rt.cfg.prefs.hysteresis_f == 2.5
+
+
+def test_a_time_sent_in_an_odd_form_cannot_break_the_poll(make_app):
+    client, rt = make_app()
+    assert put(client, {"prefs": {"quiet_hours_start": 1365}}).status_code == 422
+    response = put(client, {"prefs": {"quiet_hours_start": "22:45:00Z"}})
+    assert response.json()["prefs"]["quiet_hours_start"] == "22:45"
+    run_once(rt, notifier=RecordingNotifier())
+
+
+def test_the_test_message_tells_which_channel_failed(make_app, fake_http, capsys):
+    fake_http.handler = lambda request: httpx.Response(200 if request.url.host == "ntfy.sh" else 400)
+    channels = dict(ntfy_topic="my-windows", pushover_user_key="u", pushover_app_token="a")
+    client, rt = make_app(make_config(
+        notifications=NotificationConfig(services=["ntfy", "pushover"], **channels)
+    ))
+    body = client.post("/api/notifications/test").json()
+    assert (body["ok"], body["services"]) == (True, ["ntfy"])
+    assert len(body["problems"]) == 1 and body["problems"][0].startswith("pushover: ")
+
+    # The console alone doesn't count: nobody was told.
+    rt.store.update(lambda cfg: setattr(cfg.notifications, "services", ["console", "pushover"]))
+    assert client.post("/api/notifications/test").status_code == 502
+
+
+def test_status_gives_a_sensor_readings_own_time(make_app, tmp_path, state_path):
+    write_state(state_path, {"indoor_temp_f": 77.0, "indoor_temp_time": "2024-06-01T08:00:00-06:00"})
+    path = tmp_path / "indoor.txt"
+    path.write_text("78")
+    client, _ = make_app(make_config(indoor_temp={"source": "sensor_file", "sensor_file_path": str(path)}))
+    indoor = client.get("/api/status").json()["indoor"]
+    assert indoor["temperature_f"] == 78.0
+    assert datetime.fromisoformat(indoor["updated_at"]).timestamp() == pytest.approx(
+        path.stat().st_mtime, abs=0.001
+    )

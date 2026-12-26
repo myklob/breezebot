@@ -19,6 +19,7 @@ import webbrowser
 from pathlib import Path
 
 from .config import ConfigStore, load_config
+from .files import write_atomically
 from .paths import CONFIG_NAME, STATE_NAME, user_data_dir
 from .presets import DEFAULT_PRESET
 
@@ -38,7 +39,7 @@ def ensure_home(home: Path | None = None) -> tuple[Path, Path]:
     home.mkdir(parents=True, exist_ok=True)
     config_path = home / CONFIG_NAME
     if not config_path.exists():
-        config_path.write_text(render_starter_config(DEFAULT_PRESET), encoding="utf-8")
+        write_atomically(config_path, render_starter_config(DEFAULT_PRESET))
     return config_path, home / STATE_NAME
 
 

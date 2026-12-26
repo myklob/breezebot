@@ -199,7 +199,9 @@ BreezeBot needs to know how warm it is inside. `indoor_temp.source`:
 - `nest`: a Nest thermostat through Google's Smart Device Management API.
 - `ble`: a Bluetooth thermometer, through a cache file its reader keeps.
 
-If the source fails, BreezeBot falls back to the last manual value.
+If the source fails, BreezeBot says so in the app and uses its last reading
+for an hour, then the last temperature you entered. A sensor file that
+hasn't been written for 12 hours counts as failed (`indoor_temp.max_age_hours`).
 
 ### Notifications
 

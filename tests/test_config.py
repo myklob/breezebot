@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from nightcool.config import (
     AppConfig,
+    ConfigFileError,
     ConfigStore,
     DaySchedule,
     EmailConfig,
@@ -99,10 +100,10 @@ def _touch_later(path: Path, seconds: int = 5) -> None:
     os.utime(path, ns=(later, later))
 
 
-def _edit(path: Path, text: str) -> None:
+def _edit(path: Path, text: str, seconds: int = 5) -> None:
     """What an editor saving the file looks like to the store."""
     path.write_text(text, encoding="utf-8")
-    _touch_later(path)
+    _touch_later(path, seconds)
 
 
 # ---- loading ------------------------------------------------------------------
@@ -672,15 +673,78 @@ def test_update_that_cannot_be_written_is_not_adopted(tmp_path, monkeypatch):
     assert [p.name for p in tmp_path.iterdir()] == ["config.yaml"]
 
 
-def test_update_overwrites_a_file_someone_broke(tmp_path):
+def test_update_never_writes_over_an_edit_with_a_mistake_in_it(tmp_path):
     path = _write(tmp_path / "config.yaml", MINIMAL_YAML)
     store = ConfigStore.from_path(path)
-    _edit(path, "location: {address: [unclosed\n")
+    half_done = MINIMAL_YAML + """
+notifications: {services: [ntfy], ntfy_topic: an-hour-of-typing}
+comfort_floor: {min_indoor_f: 7O}
+"""
+    _edit(path, half_done)
 
+    with pytest.raises(ConfigFileError, match="comfort_floor.min_indoor_f"):
+        store.update(lambda cfg: setattr(cfg.prefs, "hysteresis_f", 4.0))
+    assert path.read_text(encoding="utf-8") == half_done
+    assert store.get().prefs.hysteresis_f == 2.5
+
+    _edit(path, half_done.replace("7O", "70"), seconds=10)
     store.update(lambda cfg: setattr(cfg.prefs, "hysteresis_f", 4.0))
+    saved = load_config(path)
+    assert (saved.prefs.hysteresis_f, saved.comfort_floor.min_indoor_f) == (4.0, 70.0)
+    assert saved.notifications.ntfy_topic == "an-hour-of-typing"
+    assert store.last_error is None
 
-    assert load_config(path).prefs.hysteresis_f == 4.0
-    assert load_config(path).location.address == "Denver CO"
+
+# ---- times and secrets in a hand-edited file ----------------------------------------------
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("7:30", time(7, 30)), ("07:30", time(7, 30)), ("16:30", time(16, 30)),
+    ("22:45", time(22, 45)), ("16:30:00", time(16, 30)), ("0:15", time(0, 15)),
+    ('"7:30"', time(7, 30)), ('"16:30"', time(16, 30)),
+    # What earlier versions wrote back after misreading 22:45.
+    ("00:22:45Z", time(0, 22, 45)),
+])
+def test_times_mean_what_they_look_like_with_or_without_quotes(tmp_path, text, expected):
+    path = _write(tmp_path / "config.yaml", f"""
+schedule: {{mon: {{leave_at: {text}}}}}
+prefs: {{quiet_hours_start: {text}, quiet_hours_end: {text}}}
+""")
+    cfg = load_config(path)
+    assert cfg.schedule.mon.leave_at == expected
+    assert (cfg.prefs.quiet_hours_start, cfg.prefs.quiet_hours_end) == (expected, expected)
+    assert cfg.prefs.quiet_hours_start.tzinfo is None
+
+
+@pytest.mark.parametrize("text", ["730", "8", "7.5", "true"])
+def test_a_number_is_not_a_time(tmp_path, text):
+    path = _write(tmp_path / "config.yaml", f"prefs: {{quiet_hours_start: {text}}}")
+    with pytest.raises(ValidationError, match="07:30"):
+        load_config(path)
+
+
+def test_other_numbers_are_read_as_before(tmp_path):
+    path = _write(tmp_path / "config.yaml", """
+web: {port: 8_765}
+prefs: {hysteresis_f: 3, min_tolerable_outdoor_f: -5}
+warnings: {bad_wind_sector_deg: [0, 0x5A]}
+indoor_temp: {source: ble, ble: {mac: 10:20:30:40:50:51}}
+""")
+    cfg = load_config(path)
+    assert cfg.web.port == 8765
+    assert (cfg.prefs.hysteresis_f, cfg.prefs.min_tolerable_outdoor_f) == (3.0, -5.0)
+    assert cfg.warnings.bad_wind_sector_deg == (0.0, 90.0)
+    assert cfg.indoor_temp.ble.mac == "10:20:30:40:50:51"      # Not a number either.
+
+
+def test_a_mistake_is_described_without_quoting_the_value(tmp_path):
+    path = _write(tmp_path / "config.yaml", MINIMAL_YAML)
+    store = ConfigStore.from_path(path)
+    _edit(path, MINIMAL_YAML + "\nnotifications: {email: {password: 83920174}, ntfy_topic: 5551234}\n")
+    store.get()
+    assert "notifications.email.password: Input should be a valid string" in store.last_error
+    assert "notifications.ntfy_topic" in store.last_error       # Every mistake, not just the first.
+    assert "83920174" not in store.last_error and "5551234" not in store.last_error
 
 
 # ---- ConfigStore without a file -----------------------------------------------------------

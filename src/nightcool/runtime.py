@@ -9,13 +9,14 @@ pure — all the I/O lives here and in `providers/`.
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field, replace
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import AppConfig, ConfigStore
+from .config import AppConfig, ConfigStore, IndoorSourceKind, IndoorTempConfig
 from .engine import (
     Decision,
     HourlyForecast,
@@ -37,7 +38,7 @@ from .providers.aqi import (
     make_aqi_provider,
 )
 from .providers.geocode import GeocodeError, GeocodeResult, geocode
-from .providers.indoor import make_source, read_indoor_with_fallback
+from .providers.indoor import SourceUnavailable, make_source
 from .providers.weather import (
     CachedWeatherProvider,
     NWSProvider,
@@ -58,6 +59,11 @@ logger = logging.getLogger("nightcool.runtime")
 # How much forecast to pull: enough to plan tonight and draw tomorrow.
 FORECAST_HOURS = 24
 
+# How long a sensor may be out of reach before its last reading is given up
+# for a hand-entered one. A single missed reading shouldn't look like the
+# house changing temperature.
+KEEP_LAST_READING = timedelta(hours=1)
+
 _AUTO: Any = object()
 
 
@@ -69,8 +75,18 @@ class SetupRequired(RuntimeError):
 class Problem:
     """Something that degraded this snapshot without stopping it."""
 
-    source: str   # "weather" | "location" | "air_quality" | "config"
+    source: str   # "weather" | "location" | "air_quality" | "indoor" | "config" | "storage"
     message: str
+
+
+@dataclass(frozen=True)
+class IndoorReading:
+    """An indoor temperature, where it came from, and when it was true."""
+
+    temperature_f: float
+    source: str                 # The source's class name, or "fallback".
+    measured_at: str | None     # ISO 8601.
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +206,10 @@ class Runtime:
         self._aqi: AqiProvider | None = None
         self._aqi_key: tuple[Any, ...] | None = None
         self._aqi_cache: dict[str, Any] = {}
+        self._last_indoor: tuple[IndoorTempConfig, datetime, IndoorReading] | None = None
+        self._unsaved: dict[str, Callable[[dict[str, Any]], None]] = {}
+        self._unsaved_lock = threading.RLock()
+        self._save_problem: str | None = None
 
     # ---- config + state ------------------------------------------------
 
@@ -198,7 +218,53 @@ class Runtime:
         return self.store.get()
 
     def state(self) -> dict[str, Any]:
-        return read_state(self.state_path)
+        """state.json, plus whatever couldn't be written to it yet."""
+        state = read_state(self.state_path)
+        with self._unsaved_lock:
+            for change in self._unsaved.values():
+                change(state)
+        return state
+
+    def _save(self, what: str, change: Callable[[dict[str, Any]], None]) -> None:
+        """Make a change to state.json.
+
+        On a full disk, or an SD card that has gone read-only, the change is
+        kept in memory instead and tried again at every poll. Forgetting it
+        would mean sending the same message every 15 minutes.
+        """
+        with self._unsaved_lock:
+            self._unsaved[what] = change
+        self.save_unsaved()
+
+    def save_unsaved(self) -> None:
+        """Try again to write what couldn't be written before."""
+        with self._unsaved_lock:
+            if not self._unsaved:
+                return
+
+            def apply(state: dict[str, Any]) -> None:
+                for change in self._unsaved.values():
+                    change(state)
+
+            try:
+                update_state(self.state_path, apply)
+            except OSError as e:
+                if self._save_problem is None:
+                    logger.error("Could not write %s: %s", self.state_path, e)
+                self._save_problem = (
+                    f"BreezeBot can't write to {self.state_path.parent}: {e.strerror or e}. "
+                    "It keeps going, but a restart will lose track of what you were last told."
+                )
+                return
+            self._unsaved.clear()
+            if self._save_problem is not None:
+                logger.info("%s can be written again", self.state_path)
+                self._save_problem = None
+
+    def for_log(self, message: str) -> str:
+        """`message` without the street address, which error texts quote."""
+        address = self.cfg.location.address if self.cfg.location else None
+        return message.replace(address, "(your address)") if address else message
 
     @property
     def is_set_up(self) -> bool:
@@ -236,7 +302,7 @@ class Runtime:
                 "matched_address": result.matched_address,
             }
 
-        update_state(self.state_path, remember)
+        self._save("location_cache", remember)
         return result.latitude, result.longitude
 
     def _point_key(self) -> str | None:
@@ -261,7 +327,7 @@ class Runtime:
         try:
             name = self.weather().timezone()
         except (WeatherError, GeocodeError, SetupRequired) as e:
-            logger.warning("Could not look up the time zone: %s", e)
+            logger.warning("Could not look up the time zone: %s", self.for_log(str(e)))
             return None
         self._remember_nws_metadata()
         return name
@@ -311,7 +377,7 @@ class Runtime:
 
         cached = self.state().get("nws_cache") or {}
         if cached.get("point") != point or cached.get("metadata") != metadata:
-            update_state(self.state_path, remember)
+            self._save("nws_cache", remember)
 
     def aqi_provider(self) -> AqiProvider | None:
         if self._fixed_aqi is not _AUTO:
@@ -336,16 +402,54 @@ class Runtime:
             state_path=path,
             subscription_loader=lambda: list_subscriptions(read_state(path)),
             prune_subscription=prune,
+            strict=False,
         )
 
     # ---- readings ----------------------------------------------------------
 
-    def indoor(self, state: dict[str, Any] | None = None) -> tuple[float, str]:
-        """(°F, source name) from the configured source, with fallback."""
+    def indoor(self, state: dict[str, Any] | None = None) -> IndoorReading:
+        """The indoor temperature from the configured source.
+
+        If that can't be read: its last reading if that was just now, else
+        the last temperature entered by hand, else the default.
+        """
         state = self.state() if state is None else state
         cfg = self.cfg.indoor_temp
-        source = make_source(cfg, lambda: get_indoor_temp_or_none(state))
-        return read_indoor_with_fallback(source, cfg.manual_default_f)
+        typed_f = get_indoor_temp_or_none(state)
+        typed_at = state.get("indoor_temp_time")
+        if cfg.source == IndoorSourceKind.MANUAL:
+            value = cfg.manual_default_f if typed_f is None else typed_f
+            return IndoorReading(value, "ManualSource", typed_at)
+
+        now = self._clock() if self._clock is not None else datetime.now(timezone.utc)
+        try:
+            source = make_source(cfg, lambda: typed_f)
+            value = source.current_temperature()
+        except (SourceUnavailable, ValueError) as e:    # ValueError: a setting is missing.
+            trouble = f"Could not read the indoor temperature: {e}."
+            if self._last_indoor is not None:
+                used_cfg, at, last = self._last_indoor
+                if used_cfg == cfg and now - at < KEEP_LAST_READING:
+                    return replace(
+                        last, problem=f"{trouble} Using the last reading, {last.temperature_f:.1f}°F."
+                    )
+            if typed_f is not None:
+                return IndoorReading(
+                    typed_f, "fallback", typed_at,
+                    f"{trouble} Using the last temperature entered by hand, {typed_f:.1f}°F.",
+                )
+            return IndoorReading(
+                cfg.manual_default_f, "fallback", None,
+                f"{trouble} Using the default, {cfg.manual_default_f:.1f}°F.",
+            )
+        reading = IndoorReading(
+            value,
+            type(source).__name__,
+            source.measured_at.isoformat() if source.measured_at else None,
+            source.concern,
+        )
+        self._last_indoor = (cfg, now, reading)
+        return reading
 
     def forecast(
         self, hours: int = FORECAST_HOURS
@@ -387,10 +491,10 @@ class Runtime:
         return window_state_from(self.state() if state is None else state, self.cfg)
 
     def save_window_state(self, ws: WindowState) -> None:
-        update_state(self.state_path, lambda st: window_state_into(st, ws))
+        self._save("window_state", lambda st: window_state_into(st, ws))
 
     def save_indoor_estimate(self, estimate: IndoorEstimate) -> None:
-        update_state(self.state_path, lambda st: indoor_estimate_into(st, estimate))
+        self._save("indoor_estimate", lambda st: indoor_estimate_into(st, estimate))
 
     # ---- the whole picture -------------------------------------------------
 
@@ -407,7 +511,10 @@ class Runtime:
         if self.store.last_error:
             problems.append(Problem("config", self.store.last_error))
         state = self.state()
-        indoor_f, indoor_source = self.indoor(state)
+        indoor = self.indoor(state)
+        indoor_f = indoor.temperature_f
+        if indoor.problem:
+            problems.append(Problem("indoor", indoor.problem))
         forecast, reading, forecast_problems = self.forecast(hours)
         problems.extend(forecast_problems)
         now = self.now()
@@ -436,12 +543,14 @@ class Runtime:
             closed_for=recent_close_cause(window_state, now),
             indoor_is_estimate=is_estimate,
         )
+        if self._save_problem is not None:
+            problems.append(Problem("storage", self._save_problem))
         return Snapshot(
             now=now,
             timezone=self.timezone_name(),
             indoor_f=indoor_f,
-            indoor_source=indoor_source,
-            indoor_updated_at=state.get("indoor_temp_time"),
+            indoor_source=indoor.source,
+            indoor_updated_at=indoor.measured_at,
             forecast=forecast,
             aqi=reading,
             decision=decision,
