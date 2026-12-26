@@ -139,7 +139,11 @@ Cloudflare, add this to `workers/api/wrangler.jsonc` and deploy again:
 "routes": [{ "pattern": "breezebot.example.com", "custom_domain": true }],
 ```
 
-Change the host in your Google and Apple settings to match.
+Change the host in your Google and Apple settings to match. Then turn on
+**Always Use HTTPS** for the domain in the Cloudflare dashboard, under
+**SSL/TLS → Edge Certificates**. Signing in only works over `https://`, and
+without that setting someone who types the address without it can end up on a
+page where it doesn't.
 
 ## Check that it works
 
@@ -177,8 +181,12 @@ These are the limits that matter on Cloudflare's free plan, as of December
 
 **CPU time is the one to watch**, because it can't be known without a real
 deployment. If the cron Worker's metrics show runs that exceeded the CPU
-limit, lower `CRON_BATCH_SIZE`. A run that is cut off loses nothing: each
-household is saved as it is finished, and the rest go first next time.
+limit, lower `CRON_BATCH_SIZE`. When Cloudflare cuts a run off, the
+households already checked are saved, the one being checked loses its turn
+and may get the same message twice, and the rest go first next time. If runs
+are cut off even with `CRON_BATCH_SIZE` at 1, use the paid plan. That is most
+likely for someone with many browsers subscribed, because each push message
+is encrypted separately.
 
 For more than a handful of households, use the paid plan (10,000 requests and
 30 seconds of CPU per run) and raise both settings together, allowing about
@@ -222,5 +230,14 @@ a house should do.
 
 For each person: their email address, name if Google or Apple gave one,
 settings, home location, 400 days of advice history, and push subscriptions.
-Session cookies, sign-in links and rate-limit counters are stored only as
-hashes. **Delete account** in the app removes all of it at once.
+Session cookies and sign-in links are stored only as hashes. **Delete
+account** in the app removes all of it at once.
+
+Two things are kept separately, with no link to a person, and clear by
+themselves:
+
+- Rate-limit counters, under a hash of the email or network address, for
+  about an hour.
+- Weather lookups. Which forecast area a home is in is cached under its
+  coordinates for up to 7 days. Deleting an account removes the entry for its
+  saved home, but not for other places the person looked up or used before.

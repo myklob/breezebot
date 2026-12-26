@@ -44,10 +44,10 @@ import { eventJson, summarize } from "../../lib/history";
 import { assertPublicHttpsUrl, HttpError, isObject, unprocessable, type JsonObject } from "../../lib/http";
 import { sendNotification } from "../../lib/notify";
 import { applyPreferences, preferencesJson, type StoredPreferences } from "../../lib/preferences";
-import { allow, LIMITS, type Limit } from "../../lib/ratelimit";
+import { allow, giveBack, LIMITS, networkOf, type Limit } from "../../lib/ratelimit";
 import { createSession, endSession, sessionCookie } from "../../lib/sessions";
 import { statusJson } from "../../lib/status";
-import { cachedTimezone, lookupTimezone, WeatherError } from "../../lib/weather";
+import { cachedTimezone, forgetPoint, lookupTimezone, WeatherError } from "../../lib/weather";
 import { decodeSubscriptionKeys } from "../../lib/webpush";
 import type { RequestContext, Route } from "./types";
 
@@ -64,10 +64,13 @@ function requireUser(rc: RequestContext): User {
   return rc.session.user;
 }
 
-async function limit(rc: RequestContext, rule: Limit, subject: string): Promise<void> {
-  if (!(await allow(rc.env.DB, rule, subject, rc.now))) {
-    throw new HttpError(429, "Too many attempts. Wait a while and try again.", "rate_limited");
-  }
+async function limit(
+  rc: RequestContext,
+  rule: Limit,
+  subject: string,
+  detail = "Too many attempts. Wait a while and try again.",
+): Promise<void> {
+  if (!(await allow(rc.env.DB, rule, subject, rc.now))) throw new HttpError(429, detail, "rate_limited");
 }
 
 async function userJson(rc: RequestContext, user: User): Promise<JsonObject> {
@@ -116,14 +119,14 @@ async function signedIn(rc: RequestContext, user: User): Promise<JsonObject> {
 }
 
 async function postGoogle(rc: RequestContext): Promise<JsonObject> {
-  await limit(rc, LIMITS.signInPerIp, rc.ip);
+  await limit(rc, LIMITS.signInPerIp, networkOf(rc.ip));
   const body = await rc.body();
   const identity = await verifyGoogle(rc.env, body.credential);
   return signedIn(rc, await signInWithIdentity(rc.env.DB, identity, rc.now));
 }
 
 async function postApple(rc: RequestContext): Promise<JsonObject> {
-  await limit(rc, LIMITS.signInPerIp, rc.ip);
+  await limit(rc, LIMITS.signInPerIp, networkOf(rc.ip));
   const body = await rc.body();
   const identity = await verifyApple(rc.env, body.id_token, body.nonce, body.name);
   return signedIn(rc, await signInWithIdentity(rc.env.DB, identity, rc.now));
@@ -142,20 +145,37 @@ async function postMagicLinkSend(rc: RequestContext): Promise<JsonObject> {
   if (!authMethods(rc.env, rc.url).includes("magic_link")) {
     throw new HttpError(400, "Email sign-in is not set up on this server.", "method_unavailable");
   }
-  await limit(rc, LIMITS.magicLinkPerIp, rc.ip);
-  await limit(rc, LIMITS.magicLinkPerEmail, email);
+  const network = networkOf(rc.ip);
+  await limit(rc, LIMITS.magicLinkPerIp, network);
+  const perEmail: [Limit, string][] = [
+    [LIMITS.magicLinkPerEmailAndNetwork, `${email} ${network}`],
+    [LIMITS.magicLinkPerEmail, email],
+  ];
+  for (const [rule, subject] of perEmail) {
+    await limit(
+      rc,
+      rule,
+      subject,
+      "Too many sign-in emails to that address. A link sent in the last 24 hours still works if you " +
+        "haven't used it, so check your inbox, or try again in an hour.",
+    );
+  }
   try {
     const { devLink } = await sendMagicLink(rc.ctx, rc.url, email, rc.now);
     return devLink === null ? { ok: true } : { ok: true, dev_link: devLink };
   } catch (error) {
     if (!(error instanceof EmailError)) throw error;
     console.error(`sign-in email failed: ${error.message}`);
+    // Nothing was sent, so it doesn't count against the address. It does
+    // count against the caller, who could otherwise keep a struggling mail
+    // service busy without limit.
+    for (const [rule, subject] of perEmail) await giveBack(rc.env.DB, rule, subject, rc.now);
     throw new HttpError(502, "The sign-in email couldn't be sent. Try again in a moment.", "email_failed");
   }
 }
 
 async function postMagicLinkVerify(rc: RequestContext): Promise<JsonObject> {
-  await limit(rc, LIMITS.signInPerIp, rc.ip);
+  await limit(rc, LIMITS.signInPerIp, networkOf(rc.ip));
   const body = await rc.body();
   return signedIn(rc, await verifyMagicLink(rc.env.DB, body.token, rc.now));
 }
@@ -177,7 +197,9 @@ async function postLogout(rc: RequestContext): Promise<JsonObject> {
 async function deleteAccount(rc: RequestContext): Promise<JsonObject> {
   const user = requireUser(rc);
   await rc.body(); // Nothing in it is used; reading it applies the size limit.
+  const { location } = (await loadAccount(rc.env.DB, user.id)).prefs;
   await deleteUser(rc.env.DB, user);
+  if (location !== null) await forgetPoint(rc.ctx, location.latitude, location.longitude);
   rc.cookies.length = 0;
   rc.cookies.push(sessionCookie(rc.env, rc.url, null));
   return { ok: true };

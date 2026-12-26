@@ -9,12 +9,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import cron from "../cron/src/index";
 import { makeCtx } from "../lib/context";
 import type { Env } from "../lib/env";
+import { BudgetExceeded } from "../lib/http";
+import { sendNotification } from "../lib/notify";
 import { runBatch } from "../lib/poll";
+import type { StoredNotifications } from "../lib/preferences";
 import {
   api,
   COOL_NIGHT,
   DENVER,
   mockOutbound,
+  nwsPoint,
   pushSubscription,
   resetData,
   signIn,
@@ -264,6 +268,89 @@ describe("the 15-minute poll", () => {
     expect(calls).toHaveLength(0);
     // Not stamped, so this household is first in line next run.
     expect((await stateOf(home.id)).last_polled_at).toBeNull();
+  });
+
+  it("still reaches everyone else when every run is killed at the same household", async () => {
+    // Cloudflare ends a run that uses too much CPU: nothing is thrown and
+    // nothing after that point happens. A request that is never answered,
+    // in a run nobody waits for, looks the same to the code.
+    const homes = [];
+    for (const name of ["sam", "alex", "kit"]) homes.push(await household(`${name}@example.com`, ["ntfy"], `topic-${name}`));
+    // The one the queue starts with.
+    const first = [...homes].sort((a, b) => (a.id < b.id ? -1 : 1))[0]?.id as string;
+    await env.DB.prepare("UPDATE preferences SET document = json_set(document, '$.notifications.ntfy_topic', 'fatal') WHERE user_id = ?1")
+      .bind(first).run();
+    let kill: () => void = () => {};
+    services({
+      [NTFY]: (call: OutboundCall) => {
+        if (!call.url.endsWith("/fatal")) return new Response("{}");
+        kill();
+        return new Promise<Response>(() => {});
+      },
+    });
+    for (let run = 0; run < 3; run++) {
+      vi.setSystemTime(EVENING + run * 15 * 60_000);
+      const killed = new Promise<void>((resolve) => { kill = resolve; });
+      await Promise.race([killed, runBatch(makeCtx(settings, 45), Date.now() / 1000)]);
+    }
+    for (const home of homes) expect((await stateOf(home.id)).last_action).toBe(home.id === first ? null : "open");
+  });
+
+  it("gives a household its place in the queue back when the run is out of requests", async () => {
+    const home = await household("sam@example.com", ["ntfy"]);
+    await env.DB.prepare("UPDATE user_state SET last_polled_at = 12345 WHERE user_id = ?1").bind(home.id).run();
+    const ctx = makeCtx(settings, 45);
+    services({
+      "https://api.weather.gov/points/": () => {
+        ctx.budget.used = 45;
+        return Response.json(nwsPoint());
+      },
+    });
+    expect(await runBatch(ctx, EVENING / 1000)).toMatchObject({ polled: 0, failed: 0, deferred: 1 });
+    expect(await stateOf(home.id)).toMatchObject({ last_polled_at: 12345, last_action: null });
+  });
+
+  it("waits for the next run rather than telling only some of a household's devices", async () => {
+    const home = await household("sam@example.com", ["web_push", "ntfy", "email"]);
+    for (const device of ["tablet", "laptop", "desktop"]) {
+      await api("POST", "/api/push/subscribe", { cookie: home.cookie, env: settings, body: pushSubscription(`${PUSH}send/${device}`) });
+    }
+    const calls = services();
+    // Someone earlier in the run has used requests; six are left. The
+    // forecast takes two, and the messages would take six.
+    const ctx = makeCtx(settings, 10);
+    ctx.budget.used = 4;
+    expect(await runBatch(ctx, EVENING / 1000)).toMatchObject({ polled: 0, notified: 0, deferred: 1 });
+    expect([PUSH, NTFY, RESEND].map((service) => sentTo(calls, service).length)).toEqual([0, 0, 0]);
+    expect((await stateOf(home.id)).last_action).toBeNull();
+
+    vi.setSystemTime(EVENING + 15 * 60_000);
+    await tick();
+    expect([PUSH, NTFY, RESEND].map((service) => sentTo(calls, service).length)).toEqual([4, 1, 1]);
+  });
+
+  it("tells as many devices as it can when a whole run is not enough for all of them", async () => {
+    const home = await household("sam@example.com", ["web_push", "ntfy", "email"]);
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (let i = 0; i < 6; i++) {
+      await api("POST", "/api/push/subscribe", { cookie: home.cookie, env: settings, body: pushSubscription(`${PUSH}send/${i}`) });
+    }
+    const calls = services();
+    // Waiting would not help: the next run has no more to give than this one.
+    expect(await runBatch(makeCtx(settings, 7), EVENING / 1000)).toMatchObject({ polled: 1, notified: 1, deferred: 0 });
+    expect(sentTo(calls, PUSH)).toHaveLength(5);
+    expect((await stateOf(home.id)).last_action).toBe("open");
+    expect(warnings.mock.calls.flat().join(" ")).toContain("4 device(s) or channel(s) not told");
+  });
+
+  it("treats running out of requests the same for email as for the other channels", async () => {
+    for (const channel of ["email", "ntfy", "web_push"]) {
+      const home = await household(`${channel}@example.com`, [channel]);
+      const chosen = { services: [channel], ntfy_server: "https://ntfy.sh", ntfy_topic: "t" } as StoredNotifications;
+      await expect(
+        sendNotification(makeCtx(settings, 0), { id: home.id, email: "sam@example.com" }, chosen, "a", "b", EVENING / 1000),
+      ).rejects.toThrow(BudgetExceeded);
+    }
   });
 
   it("does not record 'no forecast' for someone it ran out of requests for", async () => {

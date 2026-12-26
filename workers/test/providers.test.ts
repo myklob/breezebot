@@ -11,6 +11,7 @@ import { timingSafeEqual } from "../lib/crypto";
 import { geohashCenter, geohashEncode } from "../lib/geohash";
 import { assertPublicHttpsUrl, safeErrorText } from "../lib/http";
 import { headerSafe } from "../lib/notify";
+import { networkOf } from "../lib/ratelimit";
 import { extractWindGustLayer, formatCoordinate, getForecast, WeatherError } from "../lib/weather";
 import { COOL_NIGHT, DENVER, mockOutbound, nwsHourly, nwsPoint, resetData, testEnv, weatherRoutes } from "./helpers";
 
@@ -46,6 +47,37 @@ describe("weather", () => {
     expect((await env.CACHE.list({ prefix: "wx:" })).keys.map((key) => key.name)).toEqual([
       `wx:${geohashEncode(DENVER.latitude, DENVER.longitude)}:${Math.floor(NOW / 900)}`,
     ]);
+  });
+
+  it("asks about the point again when the weather service has redrawn its grid", async () => {
+    mockOutbound(weatherRoutes(START, COOL_NIGHT));
+    const ctx = makeCtx(testEnv());
+    await getForecast(ctx, DENVER.latitude, DENVER.longitude, { nowEpoch: NOW });
+    vi.restoreAllMocks();
+    const moved = `${GRID.replace("62,60", "63,61")}/forecast/hourly`;
+    const calls = mockOutbound({
+      "https://api.weather.gov/points/": { properties: { forecastHourly: moved, timeZone: "America/Denver" } },
+      [`${GRID}/forecast/hourly`]: () => new Response("gone", { status: 404 }),
+      [moved]: nwsHourly(START, COOL_NIGHT.map((temp) => temp + 1)),
+    });
+    // Late enough that the last forecast can't stand in.
+    const later = { nowEpoch: NOW + 1800 };
+    expect((await getForecast(ctx, DENVER.latitude, DENVER.longitude, later)).hours[0]?.temperature_f).toBe(65);
+    expect(calls.map((call) => call.url)).toEqual([
+      `${GRID}/forecast/hourly`, "https://api.weather.gov/points/39.7392,-104.9903", moved,
+    ]);
+    // And the new address is the one it remembers.
+    await getForecast(ctx, DENVER.latitude, DENVER.longitude, { nowEpoch: NOW + 5400 });
+    expect(calls.slice(3).map((call) => call.url)).toEqual([moved]);
+  });
+
+  it("asks only once when the same grid cell stays missing", async () => {
+    const calls = mockOutbound({
+      ...weatherRoutes(START, COOL_NIGHT),
+      [`${GRID}/forecast/hourly`]: () => new Response("gone", { status: 404 }),
+    });
+    await expect(getForecast(makeCtx(testEnv()), DENVER.latitude, DENVER.longitude, { nowEpoch: NOW })).rejects.toThrow("HTTP 404");
+    expect(calls.filter((call) => call.url.includes("/forecast/hourly"))).toHaveLength(1);
   });
 
   it("falls back to the last quarter hour's forecast when the service fails", async () => {
@@ -178,6 +210,16 @@ describe("guards", () => {
   it("takes addresses and URLs out of anything that gets logged", () => {
     const text = safeErrorText(new Error("fetch https://api.example.com/x?API_KEY=abc failed for sam@example.com"));
     expect(text).toBe("Error: fetch [url] failed for [address]");
+  });
+
+  it("reduces an IPv6 address to its connection, however it is written", () => {
+    expect(networkOf("2001:db8:1:2:3:4:5:6")).toBe("2001:db8:1:2::/64");
+    expect(networkOf("2001:0DB8:0001:0002::9")).toBe("2001:db8:1:2::/64");
+    expect(networkOf("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(networkOf("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
+    expect(networkOf("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(networkOf("203.0.113.9")).toBe("203.0.113.9");
+    expect(networkOf("unknown")).toBe("unknown");
   });
 
   it("compares secrets in constant time and hashes cells consistently", async () => {

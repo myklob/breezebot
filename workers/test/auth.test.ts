@@ -7,9 +7,12 @@ import { env } from "cloudflare:workers";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { forgetSigningKeys } from "../lib/auth";
 import { sha256Hex } from "../lib/crypto";
+import { appUrl } from "../lib/env";
 import {
   api,
+  COOL_NIGHT,
   LOCAL,
   magicToken,
   mockOutbound,
@@ -18,6 +21,7 @@ import {
   setCookies,
   signIn,
   testEnv,
+  weatherRoutes,
 } from "./helpers";
 
 const GOOGLE_CLIENT = "test-client.apps.googleusercontent.com";
@@ -254,6 +258,67 @@ describe("magic links", () => {
     // Someone else's address is unaffected.
     expect((await api("POST", "/auth/magic-link/send", { body: { email: "alex@example.com" } })).status).toBe(200);
   });
+
+  /** Ask for a link from a given internet address. */
+  const sendFrom = async (ip: string, email: string, settings = testEnv()): Promise<number> =>
+    (await api("POST", "/auth/magic-link/send", { body: { email }, headers: { "CF-Connecting-IP": ip }, env: settings })).status;
+
+  it("does not let a stranger use up someone's sign-in emails", async () => {
+    for (let i = 0; i < 9; i++) expect(await sendFrom("203.0.113.9", "sam@example.com")).toBe(i < 5 ? 200 : 429);
+    expect(await sendFrom("198.51.100.7", "sam@example.com")).toBe(200);
+    // There is still a ceiling on what anyone can make us send to one address.
+    const statuses = [];
+    for (let i = 0; i < 12; i++) statuses.push(await sendFrom(`192.0.2.${i}`, "sam@example.com"));
+    expect(statuses.filter((status) => status === 200)).toHaveLength(9); // 5 + 1 + 9 = 15
+  });
+
+  it("counts a whole IPv6 connection as one caller", async () => {
+    const statuses = [];
+    for (let i = 0; i < 25; i++) statuses.push(await sendFrom(`2001:db8:1:2::${i.toString(16)}`, `person${i}@example.com`));
+    expect(statuses.filter((status) => status === 200)).toHaveLength(20);
+    expect(await sendFrom("2001:db8:1:3::1", "sam@example.com")).toBe(200);
+  });
+
+  it("does not count emails the mail service failed to send against the address", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const mail = testEnv({ DEV_MAGIC_LINKS: "", RESEND_API_KEY: "re_test", EMAIL_FROM: "hello@example.com" });
+    let down = true;
+    mockOutbound({ "https://api.resend.com/emails": () => (down ? new Response("no", { status: 500 }) : Response.json({ id: "e" })) });
+    for (let i = 0; i < 8; i++) expect(await sendFrom("198.51.100.7", "sam@example.com", mail)).toBe(502);
+    down = false;
+    for (let i = 0; i < 6; i++) expect(await sendFrom("198.51.100.7", "sam@example.com", mail)).toBe(i < 5 ? 200 : 429);
+    // The caller is still limited, or a failing mail service could be called without end.
+    down = true;
+    const statuses = [];
+    for (let i = 0; i < 10; i++) statuses.push(await sendFrom("198.51.100.7", `person${i}@example.com`, mail));
+    expect(statuses.filter((status) => status === 502)).toHaveLength(6); // 8 + 6 + 6 = 20
+  });
+
+  it("says that a link already sent still works when it won't send another", async () => {
+    for (let i = 0; i < 5; i++) await sendFrom("198.51.100.7", "sam@example.com");
+    const res = await api("POST", "/auth/magic-link/send", { body: { email: "sam@example.com" }, headers: { "CF-Connecting-IP": "198.51.100.7" } });
+    expect(((await res.json()) as any).detail).toContain("check your inbox");
+  });
+
+  it("only signs in over https, and links to https, away from a local server", async () => {
+    const calls = mockOutbound({ "https://api.resend.com/emails": { id: "email_1" } });
+    const mail = testEnv({ DEV_MAGIC_LINKS: "", APP_URL: "", RESEND_API_KEY: "re_test", EMAIL_FROM: "hello@example.com" });
+    const plain = { env: mail, base: "http://breezebot.example.com" };
+    const refused = await api("POST", "/auth/magic-link/send", { ...plain, body: { email: "sam@example.com" } });
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({
+      error: "https_required", detail: "Open https://breezebot.example.com instead: this page isn't secure.",
+    });
+    expect(calls).toHaveLength(0);
+
+    // A link opened over http is refused without being used up.
+    const token = await magicToken("sam@example.com");
+    expect((await api("POST", "/auth/magic-link/verify", { ...plain, body: { token } })).status).toBe(403);
+    expect((await api("POST", "/auth/magic-link/verify", { body: { token } })).status).toBe(200);
+
+    expect(appUrl(mail, new URL("http://breezebot.example.com/auth/magic-link/send"))).toBe("https://breezebot.example.com");
+    expect(appUrl(mail, new URL("http://localhost:8787/x"))).toBe("http://localhost:8787");
+  });
 });
 
 describe("Google sign-in", () => {
@@ -295,6 +360,27 @@ describe("Google sign-in", () => {
       expect(setCookies(res)).toEqual([]);
     }
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first<{ n: number }>())?.n).toBe(0);
+  });
+
+  it("says Google can't be reached, not that the sign-in is bad, when its keys can't be read", async () => {
+    const credential = await idToken({ email: "sam@example.com", email_verified: true });
+    const answers: [string, () => Response][] = [
+      ["an error", () => new Response("down", { status: 500 })],
+      ["too many requests", () => new Response("slow down", { status: 429 })],
+      ["a web page", () => new Response("<!doctype html>", { headers: { "Content-Type": "text/html" } })],
+      ["JSON that isn't a key set", () => Response.json({ hello: "world" })],
+      ["nothing", () => { throw new TypeError("network"); }],
+    ];
+    for (const [what, answer] of answers) {
+      vi.restoreAllMocks();
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      forgetSigningKeys();
+      mockOutbound({ [GOOGLE_KEYS]: answer });
+      const res = await google(credential);
+      expect(res.status, what).toBe(502);
+      expect(await res.json(), what).toMatchObject({ error: "provider_unavailable" });
+      expect(errors, what).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("requires Google to have verified the address", async () => {
@@ -481,6 +567,10 @@ describe("sessions", () => {
       "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at) VALUES (?1, 'e', 'p', 'a', 1)",
     ).bind(user.id).run();
     await magicToken("sam@example.com"); // An unused link for the same address.
+    mockOutbound(weatherRoutes(Math.floor(Date.now() / 3_600_000) * 3600, COOL_NIGHT));
+    await api("GET", "/api/status", { cookie });
+    // The weather cache remembers the house by its coordinates.
+    expect((await env.CACHE.list({ prefix: "pt:" })).keys.map((key) => key.name)).toEqual(["pt:39.74,-104.99"]);
 
     const res = await api("DELETE", "/api/account", { cookie });
     expect(await res.json()).toEqual({ ok: true });
@@ -493,6 +583,7 @@ describe("sessions", () => {
     }
     const links = await env.DB.prepare("SELECT COUNT(*) AS n FROM magic_links WHERE email = 'sam@example.com'").first<{ n: number }>();
     expect(links?.n).toBe(0);
+    expect((await env.CACHE.list({ prefix: "pt:" })).keys).toEqual([]);
     expect((await api("GET", "/api/session", { cookie })).status).toBe(200);
     expect(((await (await api("GET", "/api/session", { cookie })).json()) as any).authenticated).toBe(false);
     // The other account is untouched.
