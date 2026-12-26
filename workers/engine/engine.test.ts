@@ -13,12 +13,18 @@ import { describe, expect, it } from "vitest";
 import {
   advance,
   decide,
+  emptyWindowState,
   formatNotification,
+  indoorToUse,
   isQuietHours,
+  newsIn,
   predictIndoorPath,
   projectTimeline,
+  recentCloseCause,
   shouldNotify,
   summarizeMissedOpportunity,
+  trackIndoor,
+  windowsOpenNow,
   type Decision,
   type HourlyForecast,
   type WindowState,
@@ -58,7 +64,7 @@ const fixture = (name: string): string =>
 
 interface Case {
   name: string;
-  kind: "decide" | "advance" | "timeline" | "format";
+  kind: "decide" | "advance" | "timeline" | "format" | "indoor";
   input: any;
   expected: any;
 }
@@ -83,6 +89,8 @@ function run(c: Case): void {
       comfort_floor: i.comfort_floor,
       warnings: i.warnings,
       open_windows: i.open_windows,
+      closed_for: i.closed_for,
+      indoor_is_estimate: i.indoor_is_estimate,
     });
     expectDecision(result, c.expected);
   } else if (c.kind === "advance") {
@@ -90,7 +98,22 @@ function run(c: Case): void {
       schedule: i.schedule,
       prefs: i.prefs,
     });
-    expect({ notify, state }).toEqual(c.expected);
+    expect({
+      notify,
+      state,
+      news: newsIn(i.decision, i.state, state).eligible_windows,
+      open_now: windowsOpenNow(state, i.now),
+      closed_for: recentCloseCause(state, i.now),
+    }).toEqual(c.expected);
+  } else if (c.kind === "indoor") {
+    const estimate = trackIndoor(i.previous, i.typed_f, i.typed_at, i.state, i.now, i.outdoor_f);
+    const [useF, isEstimate] = indoorToUse(estimate);
+    const { temperature_f: wantF, ...rest } = c.expected.estimate;
+    const { temperature_f: gotF, ...gotRest } = estimate;
+    expect(gotRest).toEqual(rest);
+    expect(gotF).toBeCloseTo(wantF, 9);
+    expect(isEstimate).toBe(c.expected.is_estimate);
+    expect(useF).toBeCloseTo(c.expected.use_f, 9);
   } else if (c.kind === "timeline") {
     const points = projectTimeline(i.schedule, i.indoor, i.outdoor, i.gating, {
       windows: i.windows,
@@ -98,6 +121,7 @@ function run(c: Case): void {
       comfort_floor: i.comfort_floor,
       warnings: i.warnings,
       windows_open_now: i.windows_open_now,
+      closed_for: i.closed_for,
     });
     expect(points.length).toBe(c.expected.length);
     points.forEach((p, n) => {
@@ -117,11 +141,11 @@ describe("parity with the Python engine", () => {
   it("has a corpus worth running", () => {
     expect(corpus.length).toBeGreaterThan(300);
     expect(new Set(corpus.map((c) => c.kind))).toEqual(
-      new Set(["decide", "advance", "timeline", "format"]),
+      new Set(["decide", "advance", "timeline", "format", "indoor"]),
     );
   });
 
-  for (const kind of ["decide", "advance", "timeline", "format"] as const) {
+  for (const kind of ["decide", "advance", "timeline", "format", "indoor"] as const) {
     describe(kind, () => {
       for (const c of corpus.filter((x) => x.kind === kind)) {
         it(c.name, () => run(c));
@@ -249,6 +273,7 @@ describe("the rest of the engine's surface", () => {
     expect(predictIndoorPath(70, [])).toEqual([]);
     const state: WindowState | null = null;
     expect(advance(open, state, afternoon)[0]).toBe(true);
+    expect(advance(open, emptyWindowState(), afternoon)[0]).toBe(true);
   });
 });
 

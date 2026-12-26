@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import pytest
 
 from nightcool import history
+from nightcool.config import DailySchedule, DaySchedule
 from nightcool.history import DecisionEvent, load_events, record_event, summarize
 from nightcool.thermal import Observation, connect as connect_thermal, load_observations, log_observation
 
@@ -284,6 +285,76 @@ def test_close_without_an_open_counts_no_hours():
     summary = summarize(events, days=30)
     assert summary["open_hours"] == 0.0
     assert summary["close_notifications"] == 1
+
+
+def _commuters() -> DailySchedule:
+    workday = DaySchedule(target_f=68, leave_at=time(7, 30))
+    return DailySchedule(**{day: workday for day in ("mon", "tue", "wed", "thu", "fri")})
+
+
+def test_a_night_that_ended_with_leaving_the_house_counts_until_then():
+    """No close is sent to someone who shuts the windows on the way out, and
+    those nights used to add nothing (or run on into the next one)."""
+    monday = datetime(2024, 6, 17, 21, 30, tzinfo=DENVER)
+    events = [event(ts=monday + timedelta(days=n), notified=True) for n in range(3)]
+    summary = summarize(events, days=7, schedule=_commuters(), now=monday + timedelta(days=4))
+    assert summary["open_hours"] == 30.0
+
+
+def test_a_night_starts_at_the_hour_that_was_announced():
+    events = [
+        event(0, notified=True, open_at=EVENING + timedelta(hours=2)),
+        event(600, action="close", cause="warmup", windows=(), notified=True),
+    ]
+    assert summarize(events, days=7)["open_hours"] == 8.0
+
+
+def test_closing_the_last_window_by_name_ends_the_night():
+    events = [
+        event(0, windows=("bath",), notified=True),
+        event(60, windows=("bed",), notified=True),
+        event(120, action="close", cause="rain", windows=("bed",), notified=True),
+        event(300, action="close", cause="rain", windows=("bath",), notified=True),
+        event(400, action="close", cause="warmup", windows=(), notified=True),
+    ]
+    assert summarize(events, days=7)["open_hours"] == 5.0
+
+
+def test_windows_that_are_open_now_count_up_to_now():
+    events = [event(0, notified=True)]
+    assert summarize(events, days=7, now=EVENING + timedelta(hours=3))["open_hours"] == 3.0
+    ahead = [event(0, notified=True, open_at=EVENING + timedelta(hours=2))]
+    assert summarize(ahead, days=7, now=EVENING + timedelta(hours=1))["open_hours"] == 0
+
+
+def test_a_log_from_an_earlier_version_is_upgraded_in_place(tmp_path):
+    path = tmp_path / "data_log.sqlite"
+    old = sqlite3.connect(path)
+    old.executescript(history.SCHEMA.replace(",\n    open_at   TEXT", ""))
+    old.execute(
+        "INSERT INTO decisions (ts, action, windows, notified) VALUES (?, 'open', '[\"bedroom\"]', 1)",
+        (EVENING.isoformat(),),
+    )
+    old.commit()
+    assert "open_at" not in {row[1] for row in old.execute("PRAGMA table_info(decisions)")}
+    old.close()
+
+    for _ in range(2):          # The second time there is nothing left to do.
+        conn = history.connect(path)
+        try:
+            assert load_events(conn)[-1].windows == ("bedroom",)
+            record_event(conn, event(60, notified=True, open_at=EVENING + timedelta(hours=2)))
+            assert load_events(conn)[0].open_at == EVENING + timedelta(hours=2)
+        finally:
+            conn.close()
+
+
+def test_sums_are_not_limited_to_what_fits_in_the_list(conn):
+    for n in range(40):
+        record_event(conn, event(n * 60, action="open" if n % 2 == 0 else "close", notified=n % 4 < 2))
+    assert len(load_events(conn, limit=10)) == 10
+    told = load_events(conn, limit=None, notified_only=True)
+    assert len(told) == 20 and all(e.notified for e in told)
 
 
 def test_open_still_in_progress_counts_no_hours_yet():

@@ -4,8 +4,9 @@
  * were last told. `pollUser` is `daemon.run_once` from the Python
  * backend; `runBatch` is what the cron Worker calls every 15 minutes.
  */
-import { advance, formatNotification, type WindowState } from "../engine/engine";
-import { sameInstant, toIso } from "../engine/time";
+import { advance, formatNotification, newsIn, type WindowState } from "../engine/engine";
+import { fmt1 } from "../engine/format";
+import { sameInstant, toIso, type LocalTime } from "../engine/time";
 import type { Ctx } from "./context";
 import {
   listUsersToPoll,
@@ -36,9 +37,16 @@ function sameWindowState(a: WindowState, b: WindowState): boolean {
     a.last_action === b.last_action &&
     sameInstant(a.last_action_at, b.last_action_at) &&
     sameInstant(a.away_since, b.away_since) &&
+    sameInstant(a.opens_at, b.opens_at) &&
+    a.last_close_cause === b.last_close_cause &&
+    sameInstant(a.last_close_at, b.last_close_at) &&
     a.open_windows.length === b.open_windows.length &&
     a.open_windows.every((id, i) => id === b.open_windows[i])
   );
+}
+
+function stamp(at: LocalTime | null): string | null {
+  return at === null ? null : toIso(at);
 }
 
 export interface PollResult {
@@ -71,8 +79,9 @@ export async function pollUser(ctx: Ctx, row: PollRow, nowEpoch: number): Promis
     schedule: prefs.schedule,
     prefs: prefs.prefs,
   });
+  const news = notify ? newsIn(decision, snap.window_state, advanced) : decision;
   // Given the time, an advance notice says when: "Open the windows at 23:00".
-  const [title, body] = formatNotification(decision, prefs.windows, snap.now);
+  const [title, body] = formatNotification(news, prefs.windows, snap.now);
 
   const outcome: PollOutcome = {};
   const appOnly = prefs.notifications.services.length === 0;
@@ -91,17 +100,26 @@ export async function pollUser(ctx: Ctx, row: PollRow, nowEpoch: number): Promis
   if (!sameWindowState(newState, snap.window_state)) {
     outcome.window = {
       last_action: newState.last_action === "open" || newState.last_action === "close" ? newState.last_action : null,
-      last_action_at: newState.last_action_at === null ? null : toIso(newState.last_action_at),
+      last_action_at: stamp(newState.last_action_at),
       open_windows: [...newState.open_windows],
-      away_since: newState.away_since === null ? null : toIso(newState.away_since),
+      away_since: stamp(newState.away_since),
+      opens_at: stamp(newState.opens_at),
+      last_close_cause: newState.last_close_cause,
+      last_close_at: stamp(newState.last_close_at),
     };
   }
+  const estimate = snap.indoor_estimate;
+  if (newState.last_action === "open" || estimate.temperature_f !== estimate.typed_f) {
+    // Until windows have been opened, the typed-in reading says it all.
+    outcome.estimate = { ...estimate, at: toIso(estimate.at) };
+  }
 
-  // With no forecast there was no real decision to remember. Otherwise a
-  // row is written when the advice changed or a notification went out;
-  // polls that repeat the last recommendation aren't history.
+  // With no forecast there was no real decision to remember, unless it was
+  // "close up": the comfort floor needs no forecast. Otherwise a row is
+  // written when the advice changed or a notification went out; polls that
+  // repeat the last recommendation aren't history.
   const current = snap.forecast[0];
-  if (current !== undefined) {
+  if (current !== undefined || told) {
     const signature = decisionSignature(decision.action, decision.cause, decision.eligible_windows);
     if (told || state.last_signature !== signature) {
       outcome.decision = {
@@ -114,9 +132,10 @@ export async function pollUser(ctx: Ctx, row: PollRow, nowEpoch: number): Promis
           title,
           reason: decision.reason,
           windows: [...decision.eligible_windows],
-          indoor_f: snap.indoor_f,
-          outdoor_f: current.temperature_f,
+          indoor_f: Number(fmt1(snap.decision_indoor_f)),
+          outdoor_f: current?.temperature_f ?? null,
           notified: told,
+          open_at: told && decision.action === "open" ? stamp(newState.opens_at) : null,
         },
       };
     }

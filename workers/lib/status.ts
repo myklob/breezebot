@@ -6,6 +6,8 @@
 import {
   formatNotification,
   projectTimeline,
+  recentCloseCause,
+  windowsOpenNow,
   type Decision,
   type HourlyForecast,
 } from "../engine/engine";
@@ -63,12 +65,13 @@ export async function statusJson(
   const today = prefs.schedule[day];
   const current = snap.forecast[0] ?? null;
   const ws = snap.window_state;
-  const timeline = projectTimeline(prefs.schedule, snap.indoor_f, snap.forecast, prefs.gating, {
+  const timeline = projectTimeline(prefs.schedule, snap.decision_indoor_f, snap.forecast, prefs.gating, {
     windows: prefs.windows,
     prefs: prefs.prefs,
     comfort_floor: prefs.comfort_floor,
     warnings: prefs.warnings,
-    windows_open_now: ws.last_action === "open",
+    windows_open_now: windowsOpenNow(ws, snap.now).length > 0,
+    closed_for: recentCloseCause(ws, snap.now),
   });
   return {
     needs_onboarding: false,
@@ -77,6 +80,7 @@ export async function statusJson(
     timezone: snap.timezone,
     indoor: {
       temperature_f: snap.indoor_f,
+      estimate_f: Number(fmt1(snap.indoor_estimate.temperature_f)),
       source: snap.indoor_source,
       updated_at: snap.indoor_updated_at,
     },
@@ -94,10 +98,12 @@ export async function statusJson(
       leave_at: today.leave_at,
       home_all_day: today.home_all_day,
     },
+    target_f: snap.target_f,
     decision: decisionJson(snap.decision, prefs.windows),
     windows_state: {
       last_action: ws.last_action,
       since: ws.last_action_at === null ? null : toIso(ws.last_action_at),
+      opens_at: ws.opens_at === null ? null : toIso(ws.opens_at),
       open_windows: [...ws.open_windows],
     },
     timeline: timeline.map((point) => ({

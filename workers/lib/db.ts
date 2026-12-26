@@ -10,6 +10,7 @@
 import {
   defaultPreferences,
   parseStoredPreferences,
+  type StoredEstimate,
   type StoredPreferences,
   type UserState,
 } from "./preferences";
@@ -231,14 +232,22 @@ interface StateRow {
   last_action_at: string | null;
   open_windows: string | null;
   away_since: string | null;
+  opens_at: string | null;
+  last_close_cause: string | null;
+  last_close_at: string | null;
   indoor_temp_f: number | null;
   indoor_temp_at: string | null;
+  indoor_estimate_f: number | null;
+  indoor_estimate_at: string | null;
+  indoor_estimate_typed_f: number | null;
+  indoor_estimate_typed_at: string | null;
   last_signature: string | null;
 }
 
 const STATE_COLUMNS =
   "active, onboarded, last_polled_at, last_action, last_action_at, open_windows, away_since, " +
-  "indoor_temp_f, indoor_temp_at, last_signature";
+  "opens_at, last_close_cause, last_close_at, indoor_temp_f, indoor_temp_at, indoor_estimate_f, " +
+  "indoor_estimate_at, indoor_estimate_typed_f, indoor_estimate_typed_at, last_signature";
 
 function parseIdList(text: string | null): string[] {
   try {
@@ -247,6 +256,20 @@ function parseIdList(text: string | null): string[] {
   } catch {
     return [];
   }
+}
+
+function estimateFromRow(row: StateRow | null): StoredEstimate | null {
+  if (row === null) return null;
+  const { indoor_estimate_f, indoor_estimate_at, indoor_estimate_typed_f } = row;
+  if (indoor_estimate_f === null || indoor_estimate_at === null || indoor_estimate_typed_f === null) {
+    return null;
+  }
+  return {
+    temperature_f: indoor_estimate_f,
+    at: indoor_estimate_at,
+    typed_f: indoor_estimate_typed_f,
+    typed_at: row.indoor_estimate_typed_at,
+  };
 }
 
 function stateFromRow(row: StateRow | null): UserState {
@@ -258,8 +281,12 @@ function stateFromRow(row: StateRow | null): UserState {
     last_action_at: row?.last_action_at ?? null,
     open_windows: parseIdList(row?.open_windows ?? null),
     away_since: row?.away_since ?? null,
+    opens_at: row?.opens_at ?? null,
+    last_close_cause: row?.last_close_cause ?? null,
+    last_close_at: row?.last_close_at ?? null,
     indoor_temp_f: row?.indoor_temp_f ?? null,
     indoor_temp_at: row?.indoor_temp_at ?? null,
+    indoor_estimate: estimateFromRow(row),
     last_signature: row?.last_signature ?? null,
   };
 }
@@ -417,36 +444,60 @@ export interface DecisionRow {
   indoor_f: number | null;
   outdoor_f: number | null;
   notified: boolean;
+  /** The hour an "open" named, when it was sent ahead of time. */
+  open_at: string | null;
 }
 
 function insertDecisionStatement(db: D1Database, userId: string, row: DecisionRow): D1PreparedStatement {
   return db
     .prepare(
       `INSERT INTO decisions
-         (user_id, ts, ts_epoch, action, cause, title, reason, windows, indoor_f, outdoor_f, notified)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+         (user_id, ts, ts_epoch, action, cause, title, reason, windows, indoor_f, outdoor_f, notified,
+          open_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
     )
     .bind(
       userId, row.ts, row.ts_epoch, row.action, row.cause, row.title, row.reason,
-      JSON.stringify(row.windows), row.indoor_f, row.outdoor_f, row.notified ? 1 : 0,
+      JSON.stringify(row.windows), row.indoor_f, row.outdoor_f, row.notified ? 1 : 0, row.open_at,
     );
 }
 
-/** History rows at or after `sinceEpoch`, newest first. */
+/** The most history rows shown as a list. */
+export const MAX_HISTORY_EVENTS = 500;
+
+/**
+ * History rows at or after `sinceEpoch`, newest first: `events` to show as
+ * a list (the newest `MAX_HISTORY_EVENTS`), and `told`, every notification
+ * of the period, to add up. Summing the list instead would quietly leave
+ * out the older part of a busy year.
+ */
 export async function listDecisions(
   db: D1Database,
   userId: string,
   sinceEpoch: number,
-  limit = 500,
-): Promise<DecisionRow[]> {
-  const rows = await db
-    .prepare(
-      `SELECT ts, ts_epoch, action, cause, title, reason, windows, indoor_f, outdoor_f, notified
-       FROM decisions WHERE user_id = ?1 AND ts_epoch >= ?2 ORDER BY id DESC LIMIT ?3`,
-    )
-    .bind(userId, sinceEpoch, limit)
-    .all<Omit<DecisionRow, "windows" | "notified"> & { windows: string | null; notified: number }>();
-  return rows.results.map((row) => ({
+): Promise<{ events: DecisionRow[]; told: DecisionRow[] }> {
+  const columns =
+    "ts, ts_epoch, action, cause, title, reason, windows, indoor_f, outdoor_f, notified, open_at";
+  const [events, told] = await db.batch([
+    db
+      .prepare(
+        `SELECT ${columns} FROM decisions
+         WHERE user_id = ?1 AND ts_epoch >= ?2 ORDER BY id DESC LIMIT ?3`,
+      )
+      .bind(userId, sinceEpoch, MAX_HISTORY_EVENTS),
+    db
+      .prepare(
+        `SELECT ${columns} FROM decisions
+         WHERE user_id = ?1 AND ts_epoch >= ?2 AND notified = 1 ORDER BY id DESC`,
+      )
+      .bind(userId, sinceEpoch),
+  ]);
+  return { events: decisionRows(events), told: decisionRows(told) };
+}
+
+function decisionRows(result: D1Result | undefined): DecisionRow[] {
+  type Stored = Omit<DecisionRow, "windows" | "notified"> & { windows: string | null; notified: number };
+  return ((result?.results ?? []) as unknown as Stored[]).map((row) => ({
     ...row,
     title: row.title ?? "",
     reason: row.reason ?? "",
@@ -486,7 +537,13 @@ export async function listUsersToPoll(db: D1Database, limit: number): Promise<Po
 
 export interface PollOutcome {
   /** New window state, when it changed. */
-  window?: Pick<UserState, "last_action" | "last_action_at" | "open_windows" | "away_since">;
+  window?: Pick<
+    UserState,
+    | "last_action" | "last_action_at" | "open_windows" | "away_since"
+    | "opens_at" | "last_close_cause" | "last_close_at"
+  >;
+  /** Where the indoor temperature has got to, once windows have been open. */
+  estimate?: StoredEstimate;
   /** History row to append, with the signature that goes with it. */
   decision?: { row: DecisionRow; signature: string };
   /** Push endpoints the push service says are gone for good. */
@@ -508,10 +565,26 @@ export async function savePollOutcome(
     statements.push(
       db
         .prepare(
-          `UPDATE user_state SET last_action = ?2, last_action_at = ?3, open_windows = ?4, away_since = ?5
+          `UPDATE user_state SET last_action = ?2, last_action_at = ?3, open_windows = ?4, away_since = ?5,
+             opens_at = ?6, last_close_cause = ?7, last_close_at = ?8
            WHERE user_id = ?1`,
         )
-        .bind(userId, w.last_action, w.last_action_at, JSON.stringify(w.open_windows), w.away_since),
+        .bind(
+          userId, w.last_action, w.last_action_at, JSON.stringify(w.open_windows), w.away_since,
+          w.opens_at, w.last_close_cause, w.last_close_at,
+        ),
+    );
+  }
+  if (outcome.estimate) {
+    const e = outcome.estimate;
+    statements.push(
+      db
+        .prepare(
+          `UPDATE user_state SET indoor_estimate_f = ?2, indoor_estimate_at = ?3,
+             indoor_estimate_typed_f = ?4, indoor_estimate_typed_at = ?5
+           WHERE user_id = ?1`,
+        )
+        .bind(userId, e.temperature_f, e.at, e.typed_f, e.typed_at),
     );
   }
   if (outcome.decision) {

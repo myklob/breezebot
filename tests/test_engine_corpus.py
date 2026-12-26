@@ -54,4 +54,16 @@ def test_corpus_exercises_every_outcome(checked_in):
     advances = [c["expected"] for c in checked_in if c["kind"] == "advance"]
     assert any(a["notify"] for a in advances) and any(not a["notify"] for a in advances)
     assert any(a["state"]["away_since"] for a in advances)
-    assert {c["kind"] for c in checked_in} == {"decide", "advance", "timeline", "format"}
+    assert any(a["state"]["opens_at"] for a in advances)
+    assert any(a["state"]["last_close_cause"] for a in advances)
+    # An OPEN that only adds to what is open names just the new windows.
+    assert any(
+        a["notify"] and a["state"]["last_action"] == "open"
+        and 0 < len(a["news"]) < len(a["state"]["open_windows"])
+        for a in advances
+    )
+    estimates = [c["expected"] for c in checked_in if c["kind"] == "indoor"]
+    assert any(e["is_estimate"] for e in estimates) and any(not e["is_estimate"] for e in estimates)
+    assert {c["kind"] for c in checked_in} == {
+        "decide", "advance", "timeline", "format", "indoor",
+    }

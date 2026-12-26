@@ -10,11 +10,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from nightcool import __version__
+from nightcool import __version__, history
 from nightcool.config import (
     WEEKDAY_KEYS,
     AppConfig,
     ConfigStore,
+    DaySchedule,
     EmailConfig,
     Exposure,
     GatingConfig,
@@ -44,6 +45,7 @@ from .conftest import (
     ScriptedWeather,
     StubAqi,
     commuter_week,
+    home_all_week,
     make_config,
     steady_hours,
     weather_down,
@@ -169,13 +171,16 @@ def test_status_on_a_cool_evening(make_app):
     assert response.status_code == 200
     assert set(status) == {
         "needs_onboarding", "version", "now", "timezone", "indoor", "outdoor", "today",
-        "decision", "windows_state", "timeline", "forecast", "problems", "location",
+        "target_f", "decision", "windows_state", "timeline", "forecast", "problems", "location",
     }
     assert status["needs_onboarding"] is False
     assert status["version"] == __version__
     assert status["now"] == "2024-06-15T20:00:00-06:00"
     assert status["timezone"] == "America/Denver"
-    assert status["indoor"] == {"temperature_f": 71.0, "source": "ManualSource", "updated_at": None}
+    assert status["indoor"] == {
+        "temperature_f": 71.0, "estimate_f": 71.0, "source": "ManualSource", "updated_at": None,
+    }
+    assert status["target_f"] == 65.0
     assert status["outdoor"] == {
         "ts": "2024-06-15T20:00:00-06:00", "temp_f": 62.0, "dew_point_f": None,
         "wind_mph": 5.0, "gust_mph": 8.0, "wind_dir_deg": 270.0, "rain_pct": 0.0,
@@ -184,7 +189,9 @@ def test_status_on_a_cool_evening(make_app):
     assert status["today"] == {
         "weekday": "sat", "target_f": 65.0, "leave_at": None, "home_all_day": True,
     }
-    assert status["windows_state"] == {"last_action": None, "since": None, "open_windows": []}
+    assert status["windows_state"] == {
+        "last_action": None, "since": None, "opens_at": None, "open_windows": [],
+    }
     assert status["problems"] == []
     assert status["location"] == {"address": None, "latitude": 39.74, "longitude": -104.99}
 
@@ -243,7 +250,8 @@ def test_status_shows_the_manually_entered_indoor_temperature(make_app):
     client.post("/api/indoor-temp", json={"temperature_f": 76.5})
 
     assert client.get("/api/status").json()["indoor"] == {
-        "temperature_f": 76.5, "source": "ManualSource", "updated_at": "2024-06-15T20:00:00-06:00",
+        "temperature_f": 76.5, "estimate_f": 76.5, "source": "ManualSource",
+        "updated_at": "2024-06-15T20:00:00-06:00",
     }
 
 
@@ -254,7 +262,8 @@ def test_status_shows_what_the_user_was_last_told(make_app):
     status = client.get("/api/status").json()
 
     assert status["windows_state"] == {
-        "last_action": "open", "since": "2024-06-15T20:00:00-06:00", "open_windows": ["bedroom"],
+        "last_action": "open", "since": "2024-06-15T20:00:00-06:00", "opens_at": None,
+        "open_windows": ["bedroom"],
     }
 
 
@@ -1823,3 +1832,75 @@ def test_a_desktop_app_that_cannot_start_exits_with_an_error(monkeypatch, state_
         run_server(make_config(), state_path, can_quit=True)
 
     assert stopped.value.code == 3
+
+
+# ---- after the first evening: the estimate, announced openings, long histories ----------------
+
+
+def test_status_follows_a_typed_reading_through_the_night(make_app, clock):
+    client, rt = make_app(weather=ScriptedWeather(steady_hours(clock.now, 62.0)))
+    client.post("/api/indoor-temp", json={"temperature_f": 76.0})
+    run_once(rt, notifier=RecordingNotifier())
+    clock.advance(hours=2)
+    rt.weather().hours = steady_hours(clock.now, 62.0)
+
+    status = client.get("/api/status").json()
+    assert status["indoor"]["temperature_f"] == 76.0        # As typed.
+    assert 66 < status["indoor"]["estimate_f"] < 67
+    # The chart starts from where the house is, not from where it was.
+    assert status["timeline"][0]["indoor_f"] == status["indoor"]["estimate_f"]
+    assert "indoor about 66°F" in status["decision"]["reason"]
+
+
+def test_a_sensor_has_no_estimate(make_app, tmp_path):
+    reading = tmp_path / "indoor.txt"
+    reading.write_text("73.5")
+    client, _ = make_app(make_config(indoor_temp={"source": "sensor_file", "sensor_file_path": str(reading)}))
+    indoor = client.get("/api/status").json()["indoor"]
+    assert indoor["temperature_f"] == 73.5 and indoor["estimate_f"] is None
+
+
+def test_status_says_when_an_announced_opening_starts(make_app, clock):
+    # Cool enough to stay open, not cool enough to open for.
+    hours = [*steady_hours(clock.now, 70.0, 2), *steady_hours(clock.now + timedelta(hours=2), 62.0, 10)]
+    client, rt = make_app(weather=ScriptedWeather(hours))
+    run_once(rt, notifier=RecordingNotifier())
+
+    status = client.get("/api/status").json()
+    assert status["windows_state"] == {
+        "last_action": "open", "since": "2024-06-15T20:00:00-06:00",
+        "opens_at": "2024-06-15T22:00:00-06:00", "open_windows": ["bedroom"],
+    }
+    # Until then they're shut, and the plan says so.
+    assert [p["windows_open"] for p in status["timeline"][:3]] == [False, False, True]
+
+
+def test_the_evening_target_is_tomorrows(make_app):
+    schedule = home_all_week(target_f=70.0)
+    schedule.sun = DaySchedule(target_f=66.0, home_all_day=True)
+    client, _ = make_app(make_config(schedule=schedule))
+    status = client.get("/api/status").json()       # Saturday, 20:00
+    assert status["today"]["target_f"] == 70.0
+    assert status["target_f"] == 66.0
+
+
+def test_the_history_summary_counts_more_than_the_list_shows(make_app, clock):
+    client, rt = make_app()
+    conn = history.connect(rt.data_log_path)
+    try:
+        first = clock.now - timedelta(days=300)
+        for n in range(300):
+            for hours, action in ((0, "open"), (4, "close")):
+                conn.execute(
+                    "INSERT INTO decisions (ts, action, cause, windows, notified) VALUES (?, ?, 'x', '[]', 1)",
+                    ((first + timedelta(days=n, hours=hours)).isoformat(), action),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+    body = client.get("/api/history?days=365").json()
+    assert len(body["events"]) == 500
+    assert body["summary"] == {
+        "days": 365, "open_notifications": 300, "close_notifications": 300,
+        "nights_with_cooling": 300, "open_hours": 1200.0,
+    }

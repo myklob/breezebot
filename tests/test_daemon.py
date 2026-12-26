@@ -212,6 +212,7 @@ def test_close_is_sent_even_in_the_middle_of_the_night(make_house):
     house = make_house()
     house.poll()
 
+    house.indoor_is(70.0)
     decision = house.poll(at=SUNDAY_MORNING.replace(hour=2), outdoor_f=45.0)
 
     assert (decision.action, decision.cause) == ("close", "too_cold")
@@ -367,6 +368,7 @@ def test_leaving_with_the_windows_open_gets_no_close_and_no_fresh_open(make_hous
     house.poll()
 
     for at in (tuesday(7, 15), tuesday(7, 45), tuesday(8, 0), tuesday(12, 0), tuesday(15, 15)):
+        house.indoor_is(74.0)
         assert house.poll(at=at).action == "open"
 
     assert house.titles == ["Open the windows"]
@@ -405,6 +407,7 @@ def test_a_cool_day_is_offered_again_once_they_are_likely_home(make_house):
     house = make_house(make_config(schedule=commuter_week()), start=MONDAY_EVENING)
     house.poll()
     house.poll(at=tuesday(7, 45))
+    house.indoor_is(74.0)
     house.poll(at=tuesday(15, 15))
     assert house.titles == ["Open the windows"]
 
@@ -699,3 +702,143 @@ def test_as_runtime_accepts_a_runtime_a_store_or_a_config(make_runtime, state_pa
 def test_as_runtime_needs_a_state_path_for_a_bare_config():
     with pytest.raises(ValueError, match="state_path is required"):
         as_runtime(make_config())
+
+
+# ---- one typed-in reading, a whole night -----------------------------------------------
+
+
+def _through_the_night(house: House, hours: float, outdoor_f: float) -> list[tuple[str, str]]:
+    """Poll every 15 minutes and return (clock time, title) for what was sent."""
+    heard = []
+    for _ in range(int(hours * 4)):
+        before = len(house.titles)
+        house.poll(after=15, outdoor_f=outdoor_f)
+        heard += [(f"{house.clock.now:%H:%M}", title) for title in house.titles[before:]]
+    return heard
+
+
+def test_a_reading_typed_once_still_gets_its_close_at_the_comfort_floor(make_house):
+    house = make_house(make_config(comfort_floor={"min_indoor_f": 66.0}))
+    house.indoor_is(76.0)
+    house.poll(outdoor_f=58.0)
+    assert house.titles == ["Open the windows"]
+
+    heard = _through_the_night(house, 10, 58.0)
+    # 76 cools to 66 in just under an hour and a half of 58-degree air.
+    assert heard == [("21:30", "Close the windows")]
+    body = house.notifier.sent[-1][1]
+    assert "Going by the last temperature you entered, it's probably about 65°F" in body
+    # What was typed is still what was typed.
+    assert house.state["indoor_temp_f"] == 76.0
+    # History has the number the decision was made with; the thermal log,
+    # which learns how the house behaves, only ever gets real readings.
+    assert house.events()[-1].indoor_f == 65.3
+    assert {o.indoor_f for o in house.observations()} == {76.0}
+
+
+def test_the_next_evening_is_offered_without_typing_anything(make_house):
+    house = make_house(make_config(comfort_floor={"min_indoor_f": 66.0}))
+    house.indoor_is(76.0)
+    house.poll(outdoor_f=58.0)
+    _through_the_night(house, 10, 58.0)
+    assert _through_the_night(house, 12, 88.0) == []        # 06:00 to 18:00
+    assert _through_the_night(house, 3, 60.0)[0][1] == "Open the windows"
+
+
+def test_the_estimate_survives_a_restart(make_house, make_runtime, clock):
+    house = make_house(make_config(comfort_floor={"min_indoor_f": 60.0}))
+    house.indoor_is(76.0)
+    house.poll(outdoor_f=58.0)
+    _through_the_night(house, 1, 58.0)
+    before = house.rt.snapshot().decision_indoor_f
+    assert before < 72
+
+    again = make_runtime(house.rt.cfg, weather=house.weather)
+    assert again.snapshot().decision_indoor_f == pytest.approx(before, abs=0.01)
+
+
+def test_looking_at_the_dashboard_does_not_move_the_estimate(make_house):
+    house = make_house()
+    house.poll()
+    house.poll(after=15)
+    saved = house.state["indoor_estimate"]
+    house.clock.advance(minutes=10)
+    assert house.rt.snapshot().decision_indoor_f < saved["temperature_f"]
+    assert house.state["indoor_estimate"] == saved
+
+
+@pytest.mark.parametrize("saved", ["soup", {}, {"temperature_f": "warm", "typed_f": 76, "time": "x"}])
+def test_a_damaged_estimate_falls_back_to_the_reading(make_house, saved):
+    house = make_house()
+    house.indoor_is(76.0)
+    update_state(house.rt.state_path, lambda st: st.update(indoor_estimate=saved))
+    assert house.rt.snapshot().decision_indoor_f == 76.0
+
+
+# ---- announced openings, and windows added later -----------------------------------------
+
+
+def test_nothing_else_is_sent_before_the_announced_hour(make_house):
+    house = make_house()
+    house.weather.hours = [
+        *steady_hours(house.clock.now, 80.0, 2),
+        *steady_hours(house.clock.now + timedelta(hours=2), 62.0, 10),
+    ]
+    run_once(house.rt, notifier=house.notifier)
+    assert house.titles == ["Open the windows at 22:00"]
+    assert house.state["opens_at"] == "2024-06-15T22:00:00-06:00"
+
+    # It's 80 out and 72 in, which used to mean "close the windows" 15
+    # minutes after being told to open them at ten.
+    for _ in range(7):
+        house.clock.advance(minutes=15)
+        run_once(house.rt, notifier=house.notifier)
+    assert house.titles == ["Open the windows at 22:00"]
+    # The windows were shut all that while.
+    assert {o.windows_open for o in house.observations()} == {False}
+    assert house.events()[0].open_at == datetime(2024, 6, 15, 22, 0, tzinfo=DENVER)
+
+
+def test_a_window_the_rain_ruled_out_is_offered_when_it_stops(make_house):
+    house = make_house(make_config(
+        warnings=WarningPrefs(warn_on_rain=True),
+        windows=[Window(id="bath", name="Bathroom", exposure=Exposure.TILED),
+                 Window(id="bed", name="Bedroom", exposure=Exposure.EXPOSED)],
+    ))
+    house.poll(outdoor_f=62.0, rain_chance_pct=80.0)
+    house.poll(after=60, outdoor_f=62.0)
+    house.poll(after=15)
+    assert house.titles == ["Open: Bathroom", "Open: Bedroom"]
+    assert house.state["open_windows"] == ["bath", "bed"]
+    # One history row for each, and none for the polls that repeat them.
+    assert [e.title for e in house.events()] == ["Open: Bathroom", "Open: Bedroom"]
+
+
+# ---- when the weather can't be reached ---------------------------------------------------
+
+
+def test_the_floor_is_watched_through_an_outage(make_house):
+    house = make_house(make_config(comfort_floor={"min_indoor_f": 66.0}))
+    house.indoor_is(76.0)
+    house.poll(outdoor_f=58.0)
+    house.weather.error = WeatherError("the weather service is down")
+    house.indoor_is(65.5)
+    house.clock.advance(minutes=15)
+    run_once(house.rt, notifier=house.notifier)
+    assert house.titles == ["Open the windows", "Close the windows"]
+    # It was sent, so it is history, forecast or no forecast.
+    last = house.events()[-1]
+    assert (last.action, last.cause, last.outdoor_f, last.notified) == ("close", "comfort_floor", None, True)
+
+
+def test_an_outage_at_noon_does_not_bring_an_open_to_an_empty_house(make_house):
+    house = make_house(make_config(schedule=commuter_week()), start=MONDAY_EVENING)
+    house.poll()
+    house.indoor_is(74.0)
+    house.poll(at=tuesday(7, 45))
+    house.weather.error = WeatherError("the weather service is down")
+    house.clock.set(tuesday(10))
+    run_once(house.rt, notifier=house.notifier)
+    house.weather.error = None
+    house.poll(at=tuesday(10, 15))
+    assert house.titles == ["Open the windows"]

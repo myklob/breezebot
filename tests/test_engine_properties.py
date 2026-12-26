@@ -26,6 +26,7 @@ from nightcool.engine import (
     WindowState,
     advance,
     decide,
+    opening_is_ahead,
     project_timeline,
 )
 
@@ -175,7 +176,9 @@ def test_decision_is_always_well_formed(
 
 
 actions = st.sampled_from(["open", "close", "wait_until", "summary"])
-causes = st.sampled_from([None, "cooling", "warmup", "rain", "air_quality", "comfort_floor"])
+causes = st.sampled_from(
+    [None, "cooling", "warmup", "rain", "air_quality", "comfort_floor", "no_forecast"]
+)
 window_subsets = st.lists(st.sampled_from(window_ids), unique=True)
 
 
@@ -188,6 +191,12 @@ def states(draw, now: datetime) -> WindowState:
         last_action_at=draw(st.none() | st.just(now - back)),
         open_windows=tuple(draw(window_subsets)) if last_action == "open" else (),
         away_since=draw(st.none() | st.just(now - back)),
+        opens_at=(
+            draw(st.none() | st.just(now + timedelta(minutes=draw(st.integers(-120, 120)))))
+            if last_action == "open" else None
+        ),
+        last_close_cause=draw(st.sampled_from([None, "rain", "air_quality"])),
+        last_close_at=draw(st.none() | st.just(now - back)),
     )
 
 
@@ -203,13 +212,17 @@ def test_advance_never_notifies_without_cause(
     notify, new_state = advance(decision, state, now, schedule=schedule, prefs=prefs)
 
     assert new_state.last_action in (None, "open", "close")
-    if action in ("wait_until", "summary"):
+    if action in ("wait_until", "summary") or cause == "no_forecast":
+        assert notify is False
+    if opening_is_ahead(state, now):
+        # They've been told when. Nothing more until then.
         assert notify is False
     if notify:
         assert action in ("open", "close")
         if action == "open":
             assert new_state.last_action == "open"
-            assert new_state.open_windows == tuple(windows)
+            assert set(windows) <= set(new_state.open_windows)
+            assert set(new_state.open_windows) <= set(windows) | set(state.open_windows)
         else:
             # A CLOSE is only news to someone who was told to open.
             assert set(new_state.open_windows) < set(state.open_windows) or (

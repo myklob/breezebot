@@ -20,8 +20,9 @@ Every 15 minutes BreezeBot:
 2. Compares outdoor temperature with indoor temperature and with tonight's
    target from your weekly schedule.
 3. Says **open** when outside is cool enough to help, **close** when it
-   stops helping (it warms up, the house reaches your comfort floor, you're
-   about to leave), and otherwise nothing.
+   stops helping (it warms up, or the house reaches your comfort floor), and
+   otherwise nothing. If it warms up shortly before you leave the house, it
+   leaves you to close up on the way out.
 4. If you've switched them on, also checks humid air (dew point), air
    quality, rain, wind gusts and wind direction before letting the outside
    in.
@@ -190,7 +191,10 @@ wrong.
 
 BreezeBot needs to know how warm it is inside. `indoor_temp.source`:
 
-- `manual`: you enter it in the app or with `nightcool set-indoor`.
+- `manual`: you enter it in the app or with `nightcool set-indoor`. You don't
+  have to keep doing it: BreezeBot works out roughly where the house has got
+  to since, and says "about" when it goes by that. Enter a new reading when
+  the weather turns, or when the number in the app looks wrong.
 - `sensor_file`: another program writes a number (°F) to a file.
 - `nest`: a Nest thermostat through Google's Smart Device Management API.
 - `ble`: a Bluetooth thermometer, through a cache file its reader keeps.
@@ -246,7 +250,7 @@ workers/                     the hosted backend: the same engine in TypeScript,
 docs/API.md                  the REST contract both backends serve
 ```
 
-The engine exists twice, in Python and in TypeScript. A shared set of 422
+The engine exists twice, in Python and in TypeScript. A shared set of about 600
 recorded cases (`tests/fixtures/engine_corpus.json`) keeps them honest:
 both test suites run every case and must give the same answer.
 

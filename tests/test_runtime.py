@@ -27,6 +27,7 @@ from nightcool.config import (
 from nightcool.engine import WindowState
 from nightcool.notifiers import ConsoleNotifier, WebPushNotifier, generate_vapid_keys
 from nightcool.providers.geocode import GeocodeError, GeocodeResult
+from nightcool.providers.weather import CachedWeatherProvider, WeatherError
 from nightcool.runtime import (
     Problem,
     Runtime,
@@ -43,6 +44,7 @@ from .conftest import (
     Clock,
     ScriptedWeather,
     StubAqi,
+    Ticker,
     make_config,
     steady_hours,
     weather_down,
@@ -531,6 +533,9 @@ def test_window_state_into_writes_plain_json_values():
         "last_action_time": "2024-06-15T20:00:00-06:00",
         "open_windows": ["bedroom"],
         "away_since": None,
+        "opens_at": None,
+        "last_close_cause": None,
+        "last_close_time": None,
     }
 
 
@@ -755,3 +760,16 @@ def test_forecast_recovers_once_the_weather_service_is_back(nws, state_path, far
     snap = rt.snapshot()
 
     assert (snap.decision.action, snap.problems) == ("open", [])
+
+
+def test_serving_an_older_forecast_is_reported(make_runtime, clock):
+    inner = ScriptedWeather(steady_hours(clock.now, 62.0, 24))
+    ticker = Ticker()
+    rt = make_runtime(weather=CachedWeatherProvider(inner, monotonic=ticker, clock=clock))
+    assert rt.snapshot().problems == []
+    inner.error = WeatherError("The weather service is down.")
+    ticker.advance(3600)
+    snap = rt.snapshot()
+    assert snap.forecast and snap.decision.action == "open"
+    assert [p.source for p in snap.problems] == ["weather"]
+    assert "Using the last forecast" in snap.problems[0].message

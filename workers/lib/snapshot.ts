@@ -5,7 +5,18 @@
  * both go through here, so they can't disagree about what the house
  * should do.
  */
-import { decide, type Decision, type HourlyForecast, type WindowState } from "../engine/engine";
+import {
+  decide,
+  indoorToUse,
+  recentCloseCause,
+  targetFor,
+  trackIndoor,
+  windowsOpenNow,
+  type Decision,
+  type HourlyForecast,
+  type IndoorEstimate,
+  type WindowState,
+} from "../engine/engine";
 import { isValidTimeZone, localTimeIn, parseIso, type LocalTime } from "../engine/time";
 import { applyAqi, AqiUnavailable, getAqi, type AqiReading } from "./aqi";
 import type { Ctx } from "./context";
@@ -23,7 +34,13 @@ export interface Problem {
 export interface Snapshot {
   now: LocalTime;
   timezone: string | null;
+  /** The reading as it was typed in. */
   indoor_f: number;
+  /** Where it has probably got to since, for the next poll to carry on from. */
+  indoor_estimate: IndoorEstimate;
+  /** The number the decision was made with: one of the two above. */
+  decision_indoor_f: number;
+  target_f: number;
   indoor_source: string;
   indoor_updated_at: string | null;
   forecast: HourlyForecast[];
@@ -49,7 +66,16 @@ export function windowStateFrom(state: UserState): WindowState {
     last_action_at: parseStamp(state.last_action_at),
     open_windows: [...state.open_windows],
     away_since: parseStamp(state.away_since),
+    opens_at: parseStamp(state.opens_at),
+    last_close_cause: state.last_close_cause,
+    last_close_at: parseStamp(state.last_close_at),
   };
+}
+
+function savedEstimate(state: UserState): IndoorEstimate | null {
+  const saved = state.indoor_estimate;
+  const at = parseStamp(saved?.at ?? null);
+  return saved === null || at === null ? null : { ...saved, at };
 }
 
 function knownZone(name: string | null | undefined): string | null {
@@ -134,17 +160,29 @@ export async function takeSnapshot(
   const now = localTimeIn(nowEpoch, clock);
   const indoor = state.indoor_temp_f ?? DEFAULT_INDOOR_F;
   const windowState = windowStateFrom(state);
-  const decision = decide(now, prefs.schedule, indoor, forecast, prefs.gating, {
+  // Nobody types a new reading every 15 minutes, so work out where the house
+  // has got to since the last one.
+  const estimate = trackIndoor(
+    savedEstimate(state), indoor, state.indoor_temp_at, windowState, now,
+    forecast[0]?.temperature_f ?? null,
+  );
+  const [decisionIndoor, isEstimate] = indoorToUse(estimate);
+  const decision = decide(now, prefs.schedule, decisionIndoor, forecast, prefs.gating, {
     windows: prefs.windows,
     prefs: prefs.prefs,
     comfort_floor: prefs.comfort_floor,
     warnings: prefs.warnings,
-    open_windows: windowState.open_windows,
+    open_windows: windowsOpenNow(windowState, now),
+    closed_for: recentCloseCause(windowState, now),
+    indoor_is_estimate: isEstimate,
   });
   return {
     now,
     timezone: zone,
     indoor_f: indoor,
+    indoor_estimate: estimate,
+    decision_indoor_f: decisionIndoor,
+    target_f: targetFor(now, prefs.schedule),
     // The name the self-hosted backend reports for a hand-entered reading.
     indoor_source: "ManualSource",
     indoor_updated_at: state.indoor_temp_at,

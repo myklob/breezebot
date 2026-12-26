@@ -5,6 +5,9 @@ every 15 minutes for several days against a house that warms and cools, with
 someone in it who does what the notifications say, and then look at what
 that person's phone received.
 
+Here the house has a live thermometer. For one typed-in reading, and for
+more kinds of weather, see `test_weeks.py`.
+
 They exist because this is where the nuisances show up: a house told to
 open again minutes after it was told to close, or an "open" that arrives
 while it is still hotter outside than in.
