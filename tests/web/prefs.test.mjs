@@ -9,7 +9,7 @@ let server;
 let requests = [];
 let failNext = 0;
 let failWith = { status: 503, detail: "Try again later." };
-let ask = null;   // If set, what loading the settings waits for.
+let ask = null;   // If set, what the answer to loading the settings waits for.
 let inFlight = 0;
 let mostInFlight = 0;
 
@@ -20,7 +20,7 @@ class FakeNode {
   remove() {}
 }
 globalThis.Node = FakeNode;
-globalThis.window = {};
+globalThis.window = new EventTarget();
 const messages = [];
 globalThis.document = Object.assign(new EventTarget(), {
   hidden: false,
@@ -171,23 +171,53 @@ test("leaving a screen or the app sends what is waiting", async () => {
   assert.equal(puts().length, 2);
 });
 
+const addPush = (prefs) => ({ notifications: { services: [...prefs.notifications.services, "web_push"] } });
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 test("closing the tab doesn't lose a change that is still asking for the latest settings", { timeout: 2_000 }, async () => {
-  const add = (prefs) => ({ notifications: { services: [...prefs.notifications.services, "web_push"] } });
   let answer;
   ask = new Promise((resolve) => { answer = resolve; });   // It won't come in time.
 
-  const first = save(add);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  const first = save(addPush);
+  await wait(20);
   assert.equal(puts().length, 0);
-  setHidden(true);
+  window.dispatchEvent(new Event("pagehide"));
   await first;
   assert.deepEqual(server.notifications.services, ["ntfy", "web_push"]);
 
   // Made while the page was already on its way out.
   await save((prefs) => ({ windows: [...prefs.windows, { id: "bedroom", name: "Bedroom" }] }));
   assert.equal(server.windows.length, 2);
-  setHidden(false);
+  window.dispatchEvent(new Event("pageshow"));   // Back again, with the Back button.
   answer();
+  server.notifications.services = ["email"];
+  await save(addPush);
+  assert.deepEqual(server.notifications.services, ["email", "web_push"]);
+});
+
+test("switching to another app or tab still asks for the latest settings first", async () => {
+  server.windows.push({ id: "attic", name: "Attic" });   // Added on another device.
+  const changes = save((prefs) => ({ windows: prefs.windows.map((w) => ({ ...w, exposure: "covered" })) }));
+  setHidden(true);
+  await changes;
+  await save(addPush);
+  setHidden(false);
+  assert.deepEqual(server.windows.map((w) => w.id), ["kitchen", "attic"]);
+});
+
+test("a request lost on the way isn't an excuse to use old settings, unless the page is going", { timeout: 5_000 }, async () => {
+  const lost = () => Promise.reject(new TypeError("Failed to fetch"));
+  server.notifications.services = ["ntfy", "email"];   // Email was added on another device.
+  ask = { then: (_, reject) => lost().catch(reject) };
+  await assert.rejects(save(addPush));
+  assert.equal(puts().length, 0);
+
+  const leaving = save(addPush);
+  await wait(50);   // Some browsers drop the request first and say why after.
+  window.dispatchEvent(new Event("pagehide"));
+  await leaving;
+  assert.equal(puts().length, 1);
+  window.dispatchEvent(new Event("pageshow"));
 });
 
 test("Continue waits for every save, and stops if any of them failed", async () => {

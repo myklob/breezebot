@@ -41,7 +41,7 @@ import {
 } from "../../lib/env";
 import { geocode, GeocodeError, MAX_ADDRESS_LENGTH, MIN_ADDRESS_LENGTH } from "../../lib/geocode";
 import { eventJson, summarize } from "../../lib/history";
-import { assertPublicHttpsUrl, HttpError, isObject, unprocessable, type JsonObject } from "../../lib/http";
+import { assertPublicHttpsUrl, HttpError, isObject, safeErrorText, unprocessable, type JsonObject } from "../../lib/http";
 import { sendNotification } from "../../lib/notify";
 import { applyPreferences, preferencesJson, type StoredPreferences } from "../../lib/preferences";
 import { allow, giveBack, LIMITS, networkOf, type Limit } from "../../lib/ratelimit";
@@ -188,7 +188,16 @@ async function postLink(rc: RequestContext): Promise<JsonObject> {
 }
 
 async function postLogout(rc: RequestContext): Promise<JsonObject> {
+  const { endpoint } = await rc.body();
   await endSession(rc.env.DB, rc.request);
+  if (rc.session && typeof endpoint === "string") {
+    // The browser is unsubscribing too. They are signed out whether or not
+    // this works, so it mustn't say otherwise; left behind, the entry goes
+    // when the push service next reports it dead.
+    await removePushSubscription(rc.env.DB, rc.session.user.id, endpoint).catch((error) => {
+      console.error(`sign-out left a push subscription behind: ${safeErrorText(error)}`);
+    });
+  }
   rc.cookies.length = 0;
   rc.cookies.push(sessionCookie(rc.env, rc.url, null));
   return { ok: true };

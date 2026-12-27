@@ -94,6 +94,6 @@ export const api = {
     magicSend: (email) => post("/auth/magic-link/send", { email }, { quiet401: true }),
     magicVerify: (token) => post("/auth/magic-link/verify", { token }, { quiet401: true }),
     link: (link_token) => post("/auth/link", { link_token }),
-    logout: () => post("/auth/logout", {}, { quiet401: true }),
+    logout: (endpoint) => post("/auth/logout", { endpoint }, { quiet401: true }),
   },
 };

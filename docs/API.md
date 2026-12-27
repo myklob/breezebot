@@ -277,7 +277,7 @@ Over plain `http://` anywhere but on this computer it is refused with `403`
 | `POST /auth/magic-link/send` | `{"email": "…"}` | `{"ok": true}`, whether or not the address is known. `429` after 5 an hour from one network, or 15 in all, to the same address; `502` if the mail service fails |
 | `POST /auth/magic-link/verify` | `{"token": "…"}` | session |
 | `POST /auth/link` | `{"link_token": "…"}` (signed in) | attaches the pending sign-in method to this account |
-| `POST /auth/logout` | — | `{"ok": true}` |
+| `POST /auth/logout` | `{"endpoint": "…"}`, optional | `{"ok": true}`. `endpoint` is this browser's push subscription, which is forgotten along with the session |
 | `DELETE /api/account` | — | deletes the account and everything stored for it (see "What is stored" in `DEPLOY.md`) |
 
 These also answer `429`, counted per hour: 20 sign-in links and 60 sign-ins

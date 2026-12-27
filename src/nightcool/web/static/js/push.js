@@ -118,17 +118,13 @@ export async function enablePush() {
 export async function disablePush() {
   const subscription = await currentSubscription();
   if (!subscription) return;
+  // The server first: if it can't be told, nothing has changed, and the app
+  // doesn't go on counting a browser that no longer listens.
+  await api.pushUnsubscribe(subscription.endpoint);
   await subscription.unsubscribe();
-  // Nothing arrives any more, whatever the server says to this. If it misses
-  // the news it finds out the next time it tries to send something here.
-  await api.pushUnsubscribe(subscription.endpoint).catch((error) => console.warn(error));
 }
 
-/**
- * Someone has left the account this browser was signed in to, and whoever
- * uses it next shouldn't get that household's alerts. Only the browser is
- * told: the session that could have told the server is gone.
- */
+/** Stop push in the browser alone, for when there is no telling the server. */
 export async function forgetSubscription() {
   try {
     await (await currentSubscription())?.unsubscribe();

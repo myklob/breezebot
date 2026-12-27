@@ -3,8 +3,8 @@
 import { api, setUnauthorizedHandler } from "./api.js";
 import { announceScreen, confirmDialog, h, mount, toast } from "./dom.js";
 import { flushSaves } from "./prefs.js";
-import { forgetSubscription, registerServiceWorker } from "./push.js";
-import { isHosted, onboardingProgress, pendingLink, state } from "./state.js";
+import { currentSubscription, forgetSubscription, registerServiceWorker } from "./push.js";
+import { isHosted, lastAccount, onboardingProgress, pendingLink, state } from "./state.js";
 import { renderDashboard } from "./views/dashboard.js";
 import { renderHistory } from "./views/history.js";
 import { renderOnboarding } from "./views/onboarding.js";
@@ -50,16 +50,26 @@ function signedOut(notice = null) {
   started = true;
 }
 
-/** Clear this browser of what belongs to the account someone has just left. */
+/** Clear this browser of what belongs to the account last signed in to here:
+ *  how far setup had got, and the alerts for that household. */
 async function forgetAccount() {
   onboardingProgress.clear();
-  pendingLink.clear();
   await forgetSubscription();
+}
+
+/** Someone may have signed in where somebody else was: with a link, or after
+ *  the other person's session ran out. */
+async function noticeNewAccount() {
+  const { id } = state.session.user;
+  const last = lastAccount.get();
+  if (last !== null && last !== id) await forgetAccount();
+  lastAccount.set(id);
 }
 
 /** Signed out, or deleted the account: start again from the front door, not
  *  from whichever settings page the last person was on. */
 async function leaveAccount() {
+  pendingLink.clear();
   await forgetAccount();
   history.replaceState(null, "", location.pathname + location.search);
   await boot();
@@ -67,7 +77,7 @@ async function leaveAccount() {
 
 async function signOut() {
   try {
-    await api.auth.logout();
+    await api.auth.logout((await currentSubscription())?.endpoint);
   } catch (error) {
     toast(`You're still signed in. ${error.detail || "Please try again."}`, "error", 6000);
     return;
@@ -159,11 +169,7 @@ async function useMagicToken() {
     return { kind: "error", text: error.detail || "That sign-in link didn't work. Ask for a new one." };
   }
   state.session = await api.session();
-  if (state.session.authenticated) {
-    const { email } = state.session.user;
-    if (current && email !== current) await forgetAccount();
-    toast(`Signed in as ${email}.`, "info", 5000);
-  }
+  if (state.session.authenticated) toast(`Signed in as ${state.session.user.email}.`, "info", 5000);
   return null;
 }
 
@@ -184,6 +190,7 @@ async function boot() {
     signedOut(linkNotice);
     return;
   }
+  if (isHosted()) await noticeNewAccount();
   if (linkNotice) toast(linkNotice.text, "error", 6000);
   if (isHosted() && (await finishPendingLink())) {
     // The account now has one more way to sign in; show it.

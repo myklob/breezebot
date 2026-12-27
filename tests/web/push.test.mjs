@@ -47,13 +47,13 @@ test("turning push off stops it in the browser and tells the server", async () =
   assert.deepEqual(calls, []);
 });
 
-test("turning push off works even if the server can't be told", async () => {
+test("if the server can't be told, push stays on rather than half off", async () => {
   serverIsDown = true;
-  await disablePush();
-  assert.equal(subscribed, false);
+  await assert.rejects(disablePush(), /Try again later/);
+  assert.equal(subscribed, true);
 });
 
-test("leaving an account stops push here without using the session that has just ended", async () => {
+test("push can be stopped here without the server", async () => {
   await forgetSubscription();
   assert.equal(subscribed, false);
   assert.deepEqual(calls, []);

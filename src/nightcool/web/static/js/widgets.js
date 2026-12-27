@@ -5,7 +5,9 @@ import { h, mount, remount, setToggle, stepper, toast, toggle } from "./dom.js";
 import { DAYS, fmtClock, fmtNum } from "./format.js";
 import { icon } from "./icons.js";
 import { loadPrefs, save, saver } from "./prefs.js";
-import { askToNotify, currentSubscription, disablePush, enablePush, pushSupport } from "./push.js";
+import {
+  askToNotify, currentSubscription, disablePush, enablePush, forgetSubscription, pushSupport,
+} from "./push.js";
 import { isHosted, state } from "./state.js";
 
 // ---- Comfort presets --------------------------------------------------------
@@ -352,17 +354,16 @@ function setChannel(name, on, settings = {}) {
   return save((prefs) => ({ notifications: { ...settings, services: servicesWith(prefs, name, on) } }));
 }
 
-/**
- * Stop push on this browser. If it was the last one signed up, the channel
- * goes off too: left on, the app would say "On: browser" and tell nobody.
- */
-async function stopPushHere() {
-  await disablePush();
+/** With the last browser gone, the channel goes off too: it would tell nobody. */
+async function dropUnusedPush() {
   const fresh = await loadPrefs(true);
   if (!fresh.notifications.web_push?.subscriptions && switchedOn(fresh).includes("web_push")) {
     await setChannel("web_push", false);
   }
 }
+
+// What ntfy accepts, and so do both backends.
+const NTFY_TOPIC = /^[A-Za-z0-9_-]{1,64}$/;
 
 function suggestTopic() {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
@@ -393,13 +394,24 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
     const others = n.web_push?.subscriptions || 0;
     const desc = h("div", { class: "toggle-desc" },
       support.supported ? "Notifications on this device, through your browser." : support.reason);
+
+    // Several requests each way, so a second tap waits for the first to be done.
+    let working = null;
+    function inTurn(job) {
+      // Straight away if possible: browsers only ask for permission after a tap.
+      const mine = working ? working.then(job) : job();
+      working = mine;
+      mine.then(() => { if (working === mine) working = null; });
+      return mine;
+    }
+
     const row = switchRow({
       iconName: "bell",
       title: "This device",
       desc,
       on: false,
       disabled: !support.supported,
-      onToggle: async (on, el) => {
+      onToggle: (on, el) => inTurn(async () => {
         try {
           if (on) {
             await askToNotify();
@@ -407,12 +419,15 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
               await setChannel("web_push", true);
               await enablePush();
             } catch (error) {
-              await stopPushHere().catch(() => {});
+              // Leave nothing half on.
+              await disablePush().catch(forgetSubscription);
+              await dropUnusedPush().catch(() => {});
               throw error;
             }
             toast("Notifications are on for this device.");
           } else {
-            await stopPushHere();
+            await disablePush();
+            await dropUnusedPush();
           }
           await loadPrefs(true);
         } catch (error) {
@@ -423,7 +438,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
           setToggle(el, Boolean(await currentSubscription()));
         }
         if (state.prefs) changed();
-      },
+      }),
     });
     const control = row.querySelector(".toggle");
     if (support.supported) {
@@ -439,35 +454,39 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
   }
 
   function ntfyRow() {
-    const n = prefs().notifications;
-    let topic = n.ntfy_topic || suggestTopic();
+    const storedTopic = () => prefs()?.notifications.ntfy_topic;
     const topicInput = h("input", {
-      class: "input", value: topic, spellcheck: "false", autocapitalize: "off", autocomplete: "off",
-      "aria-label": "ntfy topic",
-      onChange: async () => {
-        const next = topicInput.value.trim();
-        if (!next) { topicInput.value = topic; return; }
-        if (isOn("ntfy")) {
-          try {
-            await save({ notifications: { ntfy_topic: next } });
-          } catch {
-            // Alerts still go to the old topic, so that's the one to show.
-            if (topicInput.value.trim() === next) topicInput.value = topic;
-            return;
-          }
-        }
-        topic = next;
-        changed();
+      class: "input", value: storedTopic() || suggestTopic(),
+      spellcheck: "false", autocapitalize: "off", autocomplete: "off", "aria-label": "ntfy topic",
+      onChange: () => {
+        topicInput.value = topicInput.value.trim() || storedTopic() || suggestTopic();
+        if (row.querySelector(".toggle").getAttribute("aria-checked") !== "true") return;   // Goes with the switch.
+        store(save({ notifications: { ntfy_topic: topicInput.value } })).catch(() => {});
       },
     });
-    return switchRow({
+    // Once every save is answered, show the topic alerts really go to, unless
+    // the field has been edited again since.
+    let saving = 0;
+    async function store(saved) {
+      const shown = topicInput.value;
+      saving += 1;
+      try {
+        await saved;
+      } finally {
+        saving -= 1;
+        if (!saving && storedTopic() && topicInput.value === shown) topicInput.value = storedTopic();
+      }
+      changed();
+    }
+    const row = switchRow({
       iconName: "megaphone",
       title: "ntfy",
       desc: "A free, open-source notification app. No account needed.",
       on: isOn("ntfy"),
-      onToggle: async (on) => {
-        await setChannel("ntfy", on, on ? { ntfy_topic: topic } : {});
-        changed();
+      onToggle: (on) => {
+        // A name ntfy won't take can't be put right while the field is hidden.
+        if (on && !NTFY_TOPIC.test(topicInput.value)) topicInput.value = suggestTopic();
+        return store(setChannel("ntfy", on, on ? { ntfy_topic: topicInput.value } : {}));
       },
       extra: h("div", null,
         h("p", { style: { marginBottom: "8px" } },
@@ -475,6 +494,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
         topicInput,
       ),
     });
+    return row;
   }
 
   function pushoverRow() {
@@ -609,7 +629,7 @@ export function testButton() {
           toast(names.length ? "Test sent. It should arrive in a few seconds." : "No channel is switched on, so nobody was told. Switch one on above.");
         }
       } catch (error) {
-        toast(error.detail || "The test couldn't be sent.", "error", 7000);
+        if (error.status !== 401) toast(error.detail || "The test couldn't be sent.", "error", 7000);
       } finally {
         button.disabled = false;
       }

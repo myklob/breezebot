@@ -36,6 +36,7 @@ function write(key, value) {
 const ONBOARDING_KEY = "breezebot.onboarding-step";
 const INSTALL_KEY = "breezebot.install-hint-dismissed";
 const LINK_KEY = "breezebot.pending-link";
+const ACCOUNT_KEY = "breezebot.account";
 
 /** Which onboarding step someone was on, so a reload resumes there. */
 export const onboardingProgress = {
@@ -46,6 +47,12 @@ export const onboardingProgress = {
   },
   set(step) { write(ONBOARDING_KEY, String(step)); },
   clear() { write(ONBOARDING_KEY, null); },
+};
+
+/** The id of the account last signed in to here, to notice when it changes. */
+export const lastAccount = {
+  get: () => read(ACCOUNT_KEY),
+  set: (id) => write(ACCOUNT_KEY, id),
 };
 
 export const installHint = {

@@ -27,22 +27,37 @@ export function loadPrefs(force = false) {
   });
 }
 
+// Whether the page itself is going: closed, reloaded, or left for another
+// site. Being out of sight isn't enough, since someone may only have switched
+// apps, and then there is time to do this properly.
+let leaving = false;
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("pagehide", () => { leaving = true; });
+  window.addEventListener("pageshow", () => { leaving = false; });
+}
+
 /**
- * The settings as they are on the server now. If the page is on its way out
- * there is no time to ask: the request would be dropped, and the change
- * waiting for it lost. Then the copy this page has must do.
+ * The settings as they are on the server now. If the page is going there is
+ * no time to ask: the request would be dropped, and the change waiting for it
+ * lost. Then the copy this page has must do.
  */
-function latestPrefs() {
-  return new Promise((resolve, reject) => {
-    const giveUp = () => { if (document.hidden) resolve(state.prefs); };
-    const settled = () => document.removeEventListener("visibilitychange", giveUp);
-    document.addEventListener("visibilitychange", giveUp);
-    giveUp();
-    api.preferences().then(resolve, (error) => {
-      // Some browsers drop the request just before they say the page is going.
-      if (error.status === 0) resolve(state.prefs); else reject(error);
-    }).finally(settled);
+async function latestPrefs() {
+  if (leaving) return state.prefs;
+  let useOurs;
+  const pageGone = new Promise((resolve) => {
+    useOurs = () => resolve(state.prefs);
+    window.addEventListener("pagehide", useOurs);
   });
+  const asked = api.preferences().catch(async (error) => {
+    // Some browsers drop the request just before they say the page is going.
+    if (error.status === 0) await new Promise((resolve) => setTimeout(resolve, 500));
+    throw error;
+  });
+  try {
+    return await Promise.race([asked, pageGone]);
+  } finally {
+    window.removeEventListener("pagehide", useOurs);
+  }
 }
 
 /**
