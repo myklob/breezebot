@@ -134,7 +134,7 @@ async function useMagicToken() {
     const sure = await confirmDialog({
       title: "Use this sign-in link?",
       body: `You're signed in as ${current}. The link signs you out and opens the account it was sent to.`,
-      confirm: "Use the link", cancel: `Stay as ${current}`,
+      confirm: "Use the link", cancel: "Don't use it",
     });
     if (!sure) return null;
   }

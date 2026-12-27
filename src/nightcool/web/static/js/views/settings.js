@@ -190,7 +190,7 @@ function schedulePage(root) {
   const changes = saver({ ms: 600, onFailed: () => editor.show(changes.view().schedule) });
   const editor = scheduleEditor(state.prefs.schedule, (patch) => changes.later({ schedule: patch }));
   page(root, "Weekly schedule", "#/settings",
-    h("p", { class: "subtitle" }, "How cool you want the house by morning, and when you head out. BreezeBot tells you to close the windows before you leave."),
+    h("p", { class: "subtitle" }, "How cool you want the house by morning, and when you head out. Close the windows on your way out. BreezeBot tells you if it warms up well before that."),
     editor.el,
   );
 }

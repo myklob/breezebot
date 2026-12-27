@@ -65,7 +65,10 @@ async function networkFirst(request) {
   const cache = await caches.open(CACHE);
   try {
     const response = await fetch(request, { cache: "no-cache" });
-    if (response.ok) cache.put(request, response.clone());
+    // A page is stored without its query: an emailed sign-in link has its
+    // token there, and that has no business staying on the device.
+    const key = request.mode === "navigate" ? request.url.replace(/[?#].*$/, "") : request;
+    if (response.ok) cache.put(key, response.clone());
     return response;
   } catch (error) {
     const cached = await cache.match(request, { ignoreSearch: request.mode === "navigate" });

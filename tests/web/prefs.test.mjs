@@ -144,14 +144,14 @@ test("leaving a screen or the app sends what is waiting", async () => {
   const changes = saver({ ms: 60_000 });
   changes.later({ comfort_floor: { min_indoor_f: 66 } });
   flushSaves();
-  await changes.flush();
+  await loadPrefs(true);   // Waits for a save that is on its way, and starts none.
   assert.equal(server.comfort_floor.min_indoor_f, 66);
 
   changes.later({ comfort_floor: { min_indoor_f: 67 } });
   document.hidden = true;
   pageListeners.visibilitychange();
   document.hidden = false;
-  await changes.flush();
+  await loadPrefs(true);
   assert.equal(server.comfort_floor.min_indoor_f, 67);
   // So the browser finishes sending it even if the tab is closing.
   assert.ok(requests.filter((r) => r.method === "PUT").every((r) => r.keepalive));

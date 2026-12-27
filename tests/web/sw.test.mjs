@@ -139,6 +139,13 @@ test("the browser's own cache is never trusted to answer for the server", async 
   assert.deepEqual(worker.asked.map((request) => request.cache), ["no-cache", "no-cache"]);
 });
 
+test("a sign-in link's token isn't kept with the page", async () => {
+  const worker = loadWorker();
+  await worker.fire("fetch", { request: get("/?magic_token=secret", "navigate") });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([...worker.store.keys()], [SCOPE]);
+});
+
 test("offline, the shell falls back to the cache", async () => {
   const worker = loadWorker({ network: async () => { throw new TypeError("offline"); } });
   await worker.fire("install");

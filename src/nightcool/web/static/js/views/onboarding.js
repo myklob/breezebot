@@ -273,7 +273,7 @@ export async function renderOnboarding(root, { isCurrent, signOut }) {
       }, "Continue");
       return h("div", { class: "step" },
         heading(3, "Your typical", "week",
-          "Filled in from your preset. BreezeBot tells you to close up before you leave. Tap any day to change it."),
+          "Filled in from your preset. Close the windows on your way out. BreezeBot tells you if it warms up well before that. Tap any day to change it."),
         editor.el,
         h("div", { class: "bottom-action" }, button),
       );
