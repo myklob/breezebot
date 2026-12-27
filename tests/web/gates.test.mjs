@@ -181,6 +181,14 @@ test("gates that are on pass or fail against their limit", () => {
   assert.equal(chip(chips, "Wind from WNW").state, "bad");   // 290° is inside 270–360
 });
 
+test("a calm night isn't shown as wind from the north", () => {
+  const calm = status({ action: "open" });
+  Object.assign(calm.outdoor, { wind_mph: 0, gust_mph: 0, wind_dir_deg: null });
+  const on = prefs({ warnings: { warn_on_rain: false, warn_on_gusts: false, bad_wind_sector_deg: [270, 0] } });
+  assert.equal(chip(reasoningChips(calm, on), "No wind").state, "ok");
+  assert.equal(chip(reasoningChips(calm, prefs()), "Wind 0 mph").label, "Wind 0 mph");
+});
+
 test("a reading exactly at its limit passes, as in the engine", () => {
   const on = prefs({ gating: { max_dew_point_f: 51, max_aqi: 28 } });
   const chips = reasoningChips(status({ action: "open" }), on);

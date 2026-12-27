@@ -116,7 +116,8 @@ class HourlyForecast:
     temperature_f: float
     wind_speed_mph: float
     wind_gust_mph: float
-    wind_direction_deg: float
+    # Where the wind blows from. None on a calm hour: no direction to block.
+    wind_direction_deg: float | None
     rain_chance_pct: float
     # Optional: not every provider/period exposes these. None means
     # "unknown", and an enabled gate treats unknown as a pass-through —
@@ -170,9 +171,9 @@ class _Blocker:
     later_text: str   # Clause, for "Close by HH:MM — <clause>."
 
 
-def _in_bad_sector(direction_deg: float, sector: tuple[float, float] | None) -> bool:
+def _in_bad_sector(direction_deg: float | None, sector: tuple[float, float] | None) -> bool:
     """Return True if `direction_deg` is inside the user's bad-wind arc."""
-    if sector is None:
+    if sector is None or direction_deg is None:
         return False
     lo, hi = sector
     if lo <= hi:
@@ -313,7 +314,7 @@ def _window_blocker(
         if window.exposure == Exposure.EXPOSED:
             rain_limit: float | None = warnings.max_rain_chance_pct
         elif window.exposure == Exposure.COVERED:
-            rain_limit = COVERED_RAIN_LIMIT_PCT
+            rain_limit = max(COVERED_RAIN_LIMIT_PCT, warnings.max_rain_chance_pct)
         else:
             rain_limit = None
         if rain_limit is not None and closed_for == "rain":

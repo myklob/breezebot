@@ -92,7 +92,8 @@ export interface HourlyForecast {
   temperature_f: number;
   wind_speed_mph: number;
   wind_gust_mph: number;
-  wind_direction_deg: number;
+  /** Where the wind blows from. Null on a calm hour: no direction to block. */
+  wind_direction_deg: number | null;
   rain_chance_pct: number;
   // null means "unknown"; an enabled gate lets unknown through.
   dew_point_f: number | null;
@@ -202,8 +203,8 @@ function forWeekday(schedule: DailySchedule, day: number): DaySchedule {
 }
 
 /** True if `directionDeg` is inside the user's bad-wind arc. */
-function inBadSector(directionDeg: number, sector: [number, number] | null): boolean {
-  if (sector === null) return false;
+function inBadSector(directionDeg: number | null, sector: [number, number] | null): boolean {
+  if (sector === null || directionDeg === null) return false;
   const [lo, hi] = sector;
   if (lo <= hi) return lo <= directionDeg && directionDeg <= hi;
   return directionDeg >= lo || directionDeg <= hi;
@@ -289,22 +290,24 @@ function globalBlocker(
       later_text: text,
     };
   }
-  if (sectorGlobal && inBadSector(hour.wind_direction_deg, warnings.bad_wind_sector_deg)) {
+  const direction = hour.wind_direction_deg;
+  if (
+    sectorGlobal && direction !== null && inBadSector(direction, warnings.bad_wind_sector_deg)
+  ) {
     return {
       cause: "wind",
-      now_text: `Wind is from ${fmt0(hour.wind_direction_deg)}°, inside your blocked sector.`,
+      now_text: `Wind is from ${fmt0(direction)}°, inside your blocked sector.`,
       later_text: "wind swings into your blocked sector",
     };
   }
   if (
     sectorGlobal &&
     closedFor === "wind" &&
-    inBadSector(
-      hour.wind_direction_deg, widenSector(warnings.bad_wind_sector_deg, REOPEN_WIND_DEG),
-    )
+    direction !== null &&
+    inBadSector(direction, widenSector(warnings.bad_wind_sector_deg, REOPEN_WIND_DEG))
   ) {
     const text =
-      `Wind is from ${fmt0(hour.wind_direction_deg)}°, only just outside your blocked sector.`;
+      `Wind is from ${fmt0(direction)}°, only just outside your blocked sector.`;
     return {
       cause: "wind",
       now_text: `${text} Waiting for it to swing further round.`,
@@ -354,8 +357,9 @@ function windowBlocker(
   if (warnings.warn_on_rain) {
     let rainLimit: number | null;
     if (window.exposure === "exposed") rainLimit = warnings.max_rain_chance_pct;
-    else if (window.exposure === "covered") rainLimit = COVERED_RAIN_LIMIT_PCT;
-    else rainLimit = null;
+    else if (window.exposure === "covered") {
+      rainLimit = Math.max(COVERED_RAIN_LIMIT_PCT, warnings.max_rain_chance_pct);
+    } else rainLimit = null;
     if (rainLimit !== null && closedFor === "rain") rainLimit -= REOPEN_RAIN_PCT;
     if (rainLimit !== null && hour.rain_chance_pct > rainLimit) {
       return ["rain", `rain chance ${fmt0(hour.rain_chance_pct)}%`];

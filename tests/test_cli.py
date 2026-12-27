@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -670,6 +671,14 @@ def test_forecast_prints_a_table_with_twelve_hours(existing_config, state_path, 
     assert len(rows) == 12
     assert rows[0].split() == ["2024-06-15", "20:00", "MDT", "62.0", "-", "5.0", "8.0", "270", "0", "-"]
     assert rows[-1].startswith("2024-06-16 07:00 MDT")
+
+
+def test_forecast_shows_no_direction_for_a_calm_hour(existing_config, state_path, pinned):
+    pinned.weather = ScriptedWeather(
+        [replace(h, wind_speed_mph=0.0, wind_direction_deg=None) for h in steady_hours(pinned.clock.now, 62.0)]
+    )
+    result = invoke("forecast", "--config", existing_config, "--state", state_path)
+    assert result.output.splitlines()[1].split()[5:8] == ["0.0", "8.0", "-"]
 
 
 def test_forecast_hours_option(existing_config, state_path, pinned):

@@ -111,7 +111,6 @@ def load_observations(conn: sqlite3.Connection) -> list[Observation]:
         SELECT ts, indoor_f, outdoor_f, wind_mph, rain_pct, action,
                windows_open, hvac_active, indoor_source
         FROM observations
-        ORDER BY ts ASC
         """
     )
     out: list[Observation] = []
@@ -129,6 +128,9 @@ def load_observations(conn: sqlite3.Connection) -> list[Observation]:
                 indoor_source=row[8],
             )
         )
+    # Not ORDER BY: as text, the hour that comes twice when the clocks go back
+    # is shuffled together with itself.
+    out.sort(key=lambda o: o.ts.timestamp())
     return out
 
 

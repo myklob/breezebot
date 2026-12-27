@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import random
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from nightcool.thermal import (
     MIN_SAMPLES,
@@ -35,6 +36,17 @@ def test_log_and_load_roundtrip(tmp_path):
     assert len(rows) == 1
     assert rows[0].indoor_f == 72.0
     assert rows[0].windows_open is True
+
+
+def test_observations_stay_in_order_when_the_clocks_go_back(tmp_path):
+    conn = connect(tmp_path / "db.sqlite")
+    start = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)   # Midnight in Denver.
+    times = [(start + timedelta(minutes=15 * i)).astimezone(ZoneInfo("America/Denver")) for i in range(16)]
+    for ts in times:
+        log_observation(conn, Observation(ts=ts, indoor_f=70.0, outdoor_f=60.0, wind_mph=0, rain_pct=0,
+                                          action="open", windows_open=True, hvac_active=None))
+    # As instants: Python never calls times in the repeated hour equal across zones.
+    assert [o.ts.timestamp() for o in load_observations(conn)] == [t.timestamp() for t in times]
 
 
 def test_duplicate_timestamp_upserts(tmp_path):

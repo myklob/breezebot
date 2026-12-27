@@ -325,11 +325,12 @@ def forecast(
     for h in rows:
         dew = f"{h.dew_point_f:.0f}" if h.dew_point_f is not None else "-"
         aqi = f"{h.aqi:.0f}" if h.aqi is not None else "-"
+        wind_dir = f"{h.wind_direction_deg:.0f}" if h.wind_direction_deg is not None else "-"
         typer.echo(
             f"{h.timestamp.astimezone(tz).strftime('%Y-%m-%d %H:%M %Z'):<22} "
             f"{h.temperature_f:>7.1f} {dew:>6} "
             f"{h.wind_speed_mph:>6.1f} {h.wind_gust_mph:>6.1f} "
-            f"{h.wind_direction_deg:>5.0f} {h.rain_chance_pct:>6.0f} {aqi:>5}"
+            f"{wind_dir:>5} {h.rain_chance_pct:>6.0f} {aqi:>5}"
         )
     for problem in problems:
         typer.secho(f"Problem ({problem.source}): {problem.message}", fg=typer.colors.YELLOW)

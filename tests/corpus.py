@@ -397,6 +397,13 @@ def _scenarios() -> list[dict[str, Any]]:
         ("open: flagged window sits out a bad wind",
          _decide_input(SAT_8PM, 71.0, _hours(SAT_8PM, [62.0] * 6, wind_direction_deg=90.0),
                        windows=sided, warnings=sector)),
+        ("open: a calm night has no wind to keep out",
+         _decide_input(SAT_8PM, 71.0, _hours(SAT_8PM, [62.0] * 6, wind_speed_mph=0.0, wind_direction_deg=None),
+                       warnings=WarningPrefs(bad_wind_sector_deg=(270.0, 0.0)))),
+        ("open: a covered window under a rain limit higher than its own",
+         _decide_input(SAT_8PM, 71.0, _hours(SAT_8PM, [62.0] * 6, rain_chance_pct=70.0),
+                       windows=[*two, Window(id="porch", name="Porch", exposure=Exposure.COVERED)],
+                       warnings=WarningPrefs(warn_on_rain=True, max_rain_chance_pct=80.0))),
         ("open: already open, inside the hysteresis band",
          _decide_input(SAT_8PM, 71.0, _hours(SAT_8PM, [70.0] * 6),
                        schedule=_home_all_week(68.0), open_windows=["bedroom"])),
@@ -634,13 +641,16 @@ def _rand_outdoor(rng: random.Random, now: datetime, count: int) -> list[HourlyF
     out = []
     for i in range(count):
         temp = base + drift * i + rng.choice([-1.5, -0.5, 0.0, 0.25, 0.5, 1.75])
+        wind = float(rng.randint(0, 20))
+        gust = float(rng.randint(0, 35)) + rng.choice([0.0, 0.5])
+        direction = float(rng.randint(0, 359))
         out.append(
             HourlyForecast(
                 timestamp=top + timedelta(hours=i),
                 temperature_f=round(temp * 4) / 4,
-                wind_speed_mph=float(rng.randint(0, 20)),
-                wind_gust_mph=float(rng.randint(0, 35)) + rng.choice([0.0, 0.5]),
-                wind_direction_deg=float(rng.randint(0, 359)),
+                wind_speed_mph=wind,
+                wind_gust_mph=gust,
+                wind_direction_deg=direction if wind else None,
                 rain_chance_pct=float(rng.choice([0, 0, 0, 5, 15, 30, 55, 70, 90])),
                 dew_point_f=None if rng.random() < 0.2 else _temp(rng, 40, 72),
                 aqi=None if rng.random() < 0.4 else float(rng.choice([20, 45, 80, 110, 160]))

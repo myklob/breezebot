@@ -49,6 +49,15 @@ describe("weather", () => {
     ]);
   });
 
+  it("reads a calm hour as having no wind direction, not as wind from the north", async () => {
+    mockOutbound({
+      ...weatherRoutes(START, COOL_NIGHT),
+      [`${GRID}/forecast/hourly`]: nwsHourly(START, COOL_NIGHT, { windSpeed: "0 mph", windDirection: "" }),
+    });
+    const { hours } = await getForecast(makeCtx(testEnv()), DENVER.latitude, DENVER.longitude, { nowEpoch: NOW });
+    expect(hours[0]).toMatchObject({ wind_speed_mph: 0, wind_direction_deg: null });
+  });
+
   it("asks about the point again when the weather service has redrawn its grid", async () => {
     mockOutbound(weatherRoutes(START, COOL_NIGHT));
     const ctx = makeCtx(testEnv());
