@@ -1,0 +1,161 @@
+// Loading and saving the settings: that changes made close together, on two
+// screens, or on two devices don't undo each other.
+// Run with: node --test "tests/web/*.test.mjs"
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+
+/** What the server has stored. It answers one request at a time, slowly. */
+let server;
+let requests = [];
+let failNext = 0;
+let inFlight = 0;
+let mostInFlight = 0;
+
+// Just enough of a browser for the modules to load and show a message.
+class FakeNode {
+  setAttribute() {}
+  append() {}
+  remove() {}
+}
+globalThis.Node = FakeNode;
+globalThis.window = {};
+const pageListeners = {};
+globalThis.document = {
+  hidden: false,
+  body: new FakeNode(),
+  createElement: () => new FakeNode(),
+  addEventListener: (type, fn) => { pageListeners[type] = fn; },
+};
+globalThis.fetch = async (path, { method, body, keepalive }) => {
+  inFlight += 1;
+  mostInFlight = Math.max(mostInFlight, inFlight);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  inFlight -= 1;
+  const patch = body && JSON.parse(body);
+  requests.push({ method, path, patch, keepalive });
+  if (method === "PUT") {
+    if (failNext > 0) {
+      failNext -= 1;
+      return Response.json({ detail: "Try again later." }, { status: 503 });
+    }
+    server = mergePatch(server, patch);
+  }
+  return Response.json(server);
+};
+
+const { flushSaves, loadPrefs, mergePatch, save, saver } = await import("../../src/nightcool/web/static/js/prefs.js");
+const { state } = await import("../../src/nightcool/web/static/js/state.js");
+
+const puts = () => requests.filter((r) => r.method === "PUT").map((r) => r.patch);
+
+beforeEach(async () => {
+  server = {
+    comfort_floor: { min_indoor_f: 64 },
+    prefs: { min_tolerable_outdoor_f: 55, hysteresis_f: 2 },
+    gating: { max_dew_point_f: 60, max_aqi: null },
+    schedule: { mon: { target_f: 72, leave_at: "07:30", home_all_day: false }, tue: { target_f: 72, leave_at: "07:30", home_all_day: false } },
+    notifications: { services: ["ntfy"] },
+    windows: [{ id: "kitchen", name: "Kitchen" }],
+  };
+  failNext = 0;
+  await loadPrefs(true);
+  requests = [];
+  inFlight = 0;
+  mostInFlight = 0;
+});
+
+test("patches are laid over each other section by section", () => {
+  const base = { a: { x: 1, y: 2 }, list: [1, 2], b: null };
+  assert.deepEqual(mergePatch(base, { a: { y: 3 }, list: [9], b: { z: 1 } }), { a: { x: 1, y: 3 }, list: [9], b: { z: 1 } });
+  assert.deepEqual(mergePatch({ a: { x: 1 } }, { a: { x: null } }), { a: { x: null } });
+  assert.deepEqual(base, { a: { x: 1, y: 2 }, list: [1, 2], b: null });
+});
+
+test("two settings changed in quick succession are both saved", async () => {
+  const changes = saver({ ms: 10 });
+  changes.later({ comfort_floor: { min_indoor_f: 65 } });
+  changes.later({ prefs: { min_tolerable_outdoor_f: 56 } });
+  changes.later({ schedule: { mon: { target_f: 70 } } });
+  changes.later({ schedule: { mon: { leave_at: "08:00" }, tue: { target_f: 71 } } });
+  // Shown at once, before any of it is stored.
+  assert.equal(changes.view().comfort_floor.min_indoor_f, 65);
+  assert.equal(changes.view().prefs.hysteresis_f, 2);
+  await changes.flush();
+  assert.equal(puts().length, 1);
+  assert.equal(server.comfort_floor.min_indoor_f, 65);
+  assert.equal(server.prefs.min_tolerable_outdoor_f, 56);
+  assert.deepEqual(server.schedule.mon, { target_f: 70, leave_at: "08:00", home_all_day: false });
+  assert.equal(server.schedule.tue.target_f, 71);
+});
+
+test("a switch turned off just after its limit was changed stays off", async () => {
+  const changes = saver({ ms: 10 });
+  changes.later({ gating: { max_dew_point_f: 61 } });
+  await changes.now({ gating: { max_dew_point_f: null } });
+  await new Promise((resolve) => setTimeout(resolve, 30));   // Nothing is left to go off late.
+  assert.equal(server.gating.max_dew_point_f, null);
+  assert.deepEqual(puts(), [{ gating: { max_dew_point_f: null } }]);
+});
+
+test("saves go one at a time, in the order they were made", async () => {
+  await Promise.all([70, 71, 72, 73].map((target_f) => save({ schedule: { mon: { target_f } } })));
+  assert.equal(mostInFlight, 1);
+  assert.deepEqual(puts().map((patch) => patch.schedule.mon.target_f), [70, 71, 72, 73]);
+  assert.equal(state.prefs.schedule.mon.target_f, 73);
+});
+
+test("loading the settings waits for a save that is on its way", async () => {
+  save({ schedule: { mon: { target_f: 68 } } });
+  assert.equal((await loadPrefs(true)).schedule.mon.target_f, 68);
+});
+
+test("a list is changed as it is on the server, not as this page loaded it", async () => {
+  // Another device turned on email and added a window since this page loaded.
+  server.notifications.services = ["ntfy", "email"];
+  server.windows.push({ id: "bedroom", name: "Bedroom" });
+  await Promise.all([
+    save((prefs) => ({ notifications: { services: [...prefs.notifications.services, "web_push"] } })),
+    save((prefs) => ({ notifications: { services: prefs.notifications.services.filter((s) => s !== "ntfy") } })),
+    save((prefs) => ({ windows: prefs.windows.map((w) => (w.id === "kitchen" ? { ...w, exposure: "covered" } : w)) })),
+  ]);
+  assert.deepEqual(server.notifications.services, ["email", "web_push"]);
+  assert.deepEqual(server.windows, [{ id: "kitchen", name: "Kitchen", exposure: "covered" }, { id: "bedroom", name: "Bedroom" }]);
+});
+
+test("after a failed save the screen goes back to what is stored", async () => {
+  const shown = [];
+  const changes = saver({ ms: 10, onFailed: () => shown.push(changes.view().schedule) });
+  failNext = 1;
+  changes.later({ schedule: { mon: { target_f: 60 } } });
+  const failed = changes.flush();
+  changes.later({ schedule: { tue: { target_f: 65 } } });   // Changed while the first was on its way.
+  await assert.rejects(failed, /Try again later/);
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].mon.target_f, 72);
+  assert.equal(shown[0].tue.target_f, 65);
+  // The failure is over: the next save isn't held up by it, and doesn't repeat it.
+  await changes.flush();
+  await changes.flush();
+  assert.equal(server.schedule.mon.target_f, 72);
+  assert.equal(server.schedule.tue.target_f, 65);
+});
+
+test("leaving a screen or the app sends what is waiting", async () => {
+  const changes = saver({ ms: 60_000 });
+  changes.later({ comfort_floor: { min_indoor_f: 66 } });
+  flushSaves();
+  await changes.flush();
+  assert.equal(server.comfort_floor.min_indoor_f, 66);
+
+  changes.later({ comfort_floor: { min_indoor_f: 67 } });
+  document.hidden = true;
+  pageListeners.visibilitychange();
+  document.hidden = false;
+  await changes.flush();
+  assert.equal(server.comfort_floor.min_indoor_f, 67);
+  // So the browser finishes sending it even if the tab is closing.
+  assert.ok(requests.filter((r) => r.method === "PUT").every((r) => r.keepalive));
+  flushSaves();   // Nothing left: must not send an empty save.
+  await loadPrefs(true);
+  assert.equal(puts().length, 2);
+});

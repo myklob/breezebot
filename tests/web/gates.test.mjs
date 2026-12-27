@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { headline, historyTitles, inSector, opensLater, reasoningChips } from "../../src/nightcool/web/static/js/gates.js";
+import { headline, historyTitles, indoorNow, inSector, opensLater, reasoningChips, windowsOpenNow } from "../../src/nightcool/web/static/js/gates.js";
 
 const TZ = "America/Denver";
 const NOW = "2026-07-14T21:14:00-06:00";
@@ -53,6 +53,44 @@ test("an opening a few minutes away still counts as now", () => {
   const s = status({ action: "open", cause: "cooling", open_at: "2026-07-14T21:20:00-06:00" });
   assert.equal(opensLater(s), false);
   assert.equal(headline(s).urgent, true);
+});
+
+test("after 'open at 10 PM' the windows count as shut until 10", () => {
+  const told = { last_action: "open", opens_at: "2026-07-14T22:00:00-06:00" };
+  const s = status({ action: "open", cause: "cooling", open_at: "2026-07-14T22:00:00-06:00" }, { windows_state: told });
+  assert.equal(windowsOpenNow(s), false);
+  assert.equal(headline(s).title, "Open the windows at 10:00 PM");
+  // If the cool air won't come after all, they are not "open" to be closed.
+  assert.equal(headline(status({ action: "close", cause: "wind" }, { windows_state: told })).title, "Keep the windows closed");
+  // Shut windows need a real difference to be worth opening: 75° against 76° isn't one.
+  const warm = status({ action: "wait_until", cause: "not_yet" }, { windows_state: told });
+  warm.outdoor.temp_f = 75;
+  assert.equal(reasoningChips(warm, prefs())[0].state, "bad");
+
+  const later = { ...s, now: "2026-07-14T22:01:00-06:00" };
+  assert.equal(windowsOpenNow(later), true);
+  assert.equal(headline(later).title, "Leave the windows open");
+});
+
+test("an open that comes sooner than announced is an action to take now", () => {
+  const told = { last_action: "open", opens_at: "2026-07-14T22:00:00-06:00" };
+  const head = headline(status({ action: "open", cause: "cooling", open_at: "2026-07-14T21:00:00-06:00" }, { windows_state: told }));
+  assert.equal(head.title, "Open the windows");
+  assert.equal(head.urgent, true);
+});
+
+test("the chips use the temperatures the advice was based on", () => {
+  // Typed in at 76° hours ago, and the house has cooled since.
+  const s = status({ action: "open", cause: "cooling" }, { indoor: { temperature_f: 76, estimate_f: 71.6 }, target_f: 70 });
+  assert.deepEqual(indoorNow(s), { f: 71.6, estimated: true });
+  const labels = reasoningChips(s, prefs()).map((chip) => chip.label);
+  assert.equal(labels[0], "64° outside, about 72° inside");
+  // The target for the morning ahead, not the one for the day that's ending (68°).
+  assert.equal(labels[1], "1.5° above target");
+
+  // A reading that hasn't moved, or that a sensor took, is just a reading.
+  assert.deepEqual(indoorNow(status({}, { indoor: { temperature_f: 76, estimate_f: 75.8 } })), { f: 75.8, estimated: false });
+  assert.deepEqual(indoorNow(status({}, { indoor: { temperature_f: 76, estimate_f: null } })), { f: 76, estimated: false });
 });
 
 test("open, with the windows already open, is not a new instruction", () => {

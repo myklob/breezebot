@@ -1,7 +1,8 @@
 // Start-up and routing. Screens are addressed by hash (#/settings/warnings)
 // so any static file server can host the app.
 import { api, setUnauthorizedHandler } from "./api.js";
-import { h, mount, toast } from "./dom.js";
+import { announceScreen, confirmDialog, h, mount, toast } from "./dom.js";
+import { flushSaves } from "./prefs.js";
 import { registerServiceWorker } from "./push.js";
 import { isHosted, onboardingProgress, state } from "./state.js";
 import { renderDashboard } from "./views/dashboard.js";
@@ -10,9 +11,13 @@ import { renderOnboarding } from "./views/onboarding.js";
 import { renderSettings } from "./views/settings.js";
 import { finishPendingLink, renderSignIn } from "./views/signin.js";
 
+const TITLES = { settings: "Settings", history: "History" };
+
 const root = document.getElementById("app");
 let cleanup = null;
 let routeToken = 0;
+let started = false;     // Whether a first screen has been shown.
+let magicToken = null;   // From an emailed sign-in link, until it's used.
 
 function loading(text = "") {
   mount(root, h("div", { class: "loading" }, h("div", { class: "spinner" }), text));
@@ -28,6 +33,7 @@ function fatal(message) {
 }
 
 function leave() {
+  flushSaves();
   if (typeof cleanup === "function") {
     try { cleanup(); } catch (error) { console.error(error); }
   }
@@ -39,6 +45,8 @@ function signedOut(notice = null) {
   state.session = { ...(state.session || {}), authenticated: false, user: null };
   state.prefs = null;
   renderSignIn(root, { session: state.session, notice, onSignedIn: () => boot() });
+  announceScreen(root, "Sign in", { focus: started });
+  started = true;
 }
 
 /** Signing out or deleting the account: start again from the front door,
@@ -56,12 +64,16 @@ async function route() {
 
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   const inSetup = state.session.needs_onboarding || onboardingProgress.get() !== null;
+  const welcome = parts[0] === "welcome" || inSetup;
+  // Screens that load something before they draw check this first, so that on
+  // a slow connection a late one can't cover the screen opened after it.
+  const isCurrent = () => token === routeToken;
   let result;
   try {
-    if (parts[0] === "welcome" || inSetup) {
-      result = await renderOnboarding(root);
+    if (welcome) {
+      result = await renderOnboarding(root, { isCurrent, signOut });
     } else if (parts[0] === "settings") {
-      result = await renderSettings(root, parts[1], { onSignedOut: leaveAccount });
+      result = await renderSettings(root, parts[1], { isCurrent, onSignedOut: leaveAccount });
     } else if (parts[0] === "history") {
       result = await renderHistory(root);
     } else {
@@ -75,37 +87,81 @@ async function route() {
   }
   // If the person navigated again while this screen was loading, it has
   // already been replaced; just tidy up after it.
-  if (token === routeToken) cleanup = result;
-  else if (typeof result === "function") result();
+  if (!isCurrent()) {
+    if (typeof result === "function") result();
+    return;
+  }
+  cleanup = result;
+  announceScreen(root, welcome ? "Setup" : TITLES[parts[0]], { focus: started });
+  started = true;
   window.scrollTo(0, 0);
 }
 
-/** A magic link lands here as ?magic_token=…; trade it for a session. */
-async function consumeMagicLink() {
+/** Sign out of an account that turned out to be someone else's. */
+async function signOut() {
+  try {
+    await api.auth.logout();
+  } catch (error) {
+    toast(`You're still signed in. ${error.detail || "Please try again."}`, "error", 6000);
+    return;
+  }
+  onboardingProgress.clear();
+  leaveAccount();
+}
+
+/** An emailed link opens the app at ?magic_token=…. Take the token out of
+ *  the address bar (and history) before anything else. */
+function takeMagicToken() {
   const url = new URL(location.href);
   const token = url.searchParams.get("magic_token");
-  if (!token) return null;
-  // Take the token out of the address bar (and history) before anything else.
+  if (!token) return;
+  magicToken = token;
   url.searchParams.delete("magic_token");
   history.replaceState(null, "", url.pathname + url.search + url.hash);
+}
+
+/**
+ * Trade the token for a session. The link may be someone else's, passed on
+ * by mistake or on purpose, so it never replaces an account that is already
+ * signed in without asking, and it says whose account was opened.
+ * Returns a notice to show if that didn't work.
+ */
+async function useMagicToken() {
+  const token = magicToken;
+  magicToken = null;
+  const current = state.session.authenticated ? state.session.user?.email : null;
+  if (current) {
+    const sure = await confirmDialog({
+      title: "Use this sign-in link?",
+      body: `You're signed in as ${current}. The link signs you out and opens the account it was sent to.`,
+      confirm: "Use the link", cancel: `Stay as ${current}`,
+    });
+    if (!sure) return null;
+  }
   try {
     await api.auth.magicVerify(token);
-    return null;
+    state.session = await api.session();
   } catch (error) {
     return { kind: "error", text: error.detail || "That sign-in link didn't work. Ask for a new one." };
   }
+  if (state.session.authenticated) {
+    if (current) onboardingProgress.clear();   // That was how far the other account had got.
+    toast(`Signed in as ${state.session.user?.email}.`, "info", 5000);
+  }
+  return null;
 }
 
 async function boot() {
   leave();
   loading();
-  const linkNotice = await consumeMagicLink();
+  takeMagicToken();
   try {
     state.session = await api.session();
   } catch (error) {
     fatal(error.detail || "Can't reach BreezeBot.");
     return;
   }
+  const linkNotice = magicToken && isHosted() ? await useMagicToken() : null;
   state.prefs = null;
   if (isHosted() && !state.session.authenticated) {
     signedOut(linkNotice);

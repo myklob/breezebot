@@ -3,9 +3,11 @@
 //
 // The shell is fetched network-first. An earlier version served it from the
 // cache forever, which meant an installed app never picked up an update;
-// now the cache is only a fallback for when the network is down.
+// now the cache is only a fallback for when the network is down. The browser
+// has a cache of its own that answers before the network does, so each request
+// here also tells it to check with the server.
 
-const CACHE = "breezebot-shell-v3";
+const CACHE = "breezebot-shell-v4";
 
 const SHELL = [
   "./",
@@ -20,6 +22,7 @@ const SHELL = [
   "js/format.js",
   "js/gates.js",
   "js/icons.js",
+  "js/prefs.js",
   "js/push.js",
   "js/state.js",
   "js/widgets.js",
@@ -39,7 +42,7 @@ self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
     // Best effort: one missing file shouldn't stop the worker installing.
-    await Promise.all(SHELL.map((path) => cache.add(path).catch(() => {})));
+    await Promise.all(SHELL.map((path) => cache.add(new Request(path, { cache: "reload" })).catch(() => {})));
     await self.skipWaiting();
   })());
 });
@@ -61,7 +64,7 @@ const isImmutable = (url) => /\/(fonts|icons)\//.test(url.pathname);
 async function networkFirst(request) {
   const cache = await caches.open(CACHE);
   try {
-    const response = await fetch(request);
+    const response = await fetch(request, { cache: "no-cache" });
     if (response.ok) cache.put(request, response.clone());
     return response;
   } catch (error) {

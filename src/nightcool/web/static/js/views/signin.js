@@ -67,9 +67,11 @@ export function renderSignIn(root, { session, notice = null, onSignedIn }) {
   function handleFailure(error, method) {
     if (error.code === "link_required" && error.body?.link_token) {
       pendingLink.set({ token: error.body.link_token, method });
-      const existing = (error.body.existing_methods || []).map((m) => METHOD_NAMES[m] || m).join(" or ");
+      const methods = error.body.existing_methods || [];
+      const existing = methods.map((m) => METHOD_NAMES[m] || m).join(" or ");
       showNotice("warn",
-        `You already have a BreezeBot account for ${error.body.email}. Sign in with ${existing} and we'll connect ${METHOD_NAMES[method]} to it.`);
+        `You already have a BreezeBot account for ${error.body.email}. Sign in with ${existing} in the next 15 minutes and we'll connect ${METHOD_NAMES[method]} to it.` +
+        (methods.includes("magic_link") ? " Open the link in this browser." : ""));
       return;
     }
     showNotice("error", error.detail || error.message || "Sign-in didn't work. Please try again.");

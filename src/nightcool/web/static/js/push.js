@@ -76,17 +76,24 @@ export async function currentSubscription() {
 }
 
 /**
+ * Ask the person to allow notifications. Comes first, before anything is
+ * saved: some browsers only show the prompt straight after a tap, and after
+ * a "no" there is nothing to switch on.
+ */
+export async function askToNotify() {
+  const support = pushSupport();
+  if (!support.supported) throw new Error(support.reason);
+  if ((await Notification.requestPermission()) !== "granted") {
+    throw new Error("Notifications weren't allowed, so there's nothing to send to this device.");
+  }
+}
+
+/**
  * Subscribe this browser. The backend must already have web push switched
  * on (that is what creates its signing key).
  */
 export async function enablePush() {
-  const support = pushSupport();
-  if (!support.supported) throw new Error(support.reason);
   const reg = await ready();
-  const permission = await Notification.requestPermission();
-  if (permission !== "granted") {
-    throw new Error("Notifications weren't allowed, so there's nothing to send to this device.");
-  }
   const { public_key: publicKey } = await api.pushKey();
   const wanted = keyBytes(publicKey);
 

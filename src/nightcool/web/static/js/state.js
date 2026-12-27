@@ -3,22 +3,11 @@ import { api } from "./api.js";
 
 export const state = {
   session: null,   // GET /api/session
-  prefs: null,     // GET /api/preferences
+  prefs: null,     // GET /api/preferences; loaded and saved by prefs.js
   presets: null,   // GET /api/presets
 };
 
 export const isHosted = () => state.session?.mode === "hosted";
-
-export async function loadPrefs(force = false) {
-  if (!state.prefs || force) state.prefs = await api.preferences();
-  return state.prefs;
-}
-
-/** Save a partial settings document; the reply is the whole new document. */
-export async function savePrefs(patch) {
-  state.prefs = await api.savePreferences(patch);
-  return state.prefs;
-}
 
 export async function loadPresets() {
   if (!state.presets) state.presets = (await api.presets()).presets;
@@ -64,16 +53,19 @@ export const installHint = {
   dismiss: () => write(INSTALL_KEY, "1"),
 };
 
-/** A sign-in method waiting to be attached to an existing account. Kept for
- *  this tab only; the token itself expires after 15 minutes. */
+// How long the server keeps a link token.
+const LINK_LIFETIME_MS = 15 * 60 * 1000;
+
+/** A sign-in method waiting to be attached to an existing account. Shared by
+ *  all tabs, because an emailed sign-in link opens in a new one. The token is
+ *  no use to anyone else: the server takes it only from its own account. */
 export const pendingLink = {
   get() {
-    try { return JSON.parse(sessionStorage.getItem(LINK_KEY) || "null"); } catch { return null; }
+    let saved = null;
+    try { saved = JSON.parse(read(LINK_KEY) || "null"); } catch { /* not ours */ }
+    const age = Date.now() - saved?.savedAt;
+    return age >= 0 && age < LINK_LIFETIME_MS ? saved : null;
   },
-  set(value) {
-    try { sessionStorage.setItem(LINK_KEY, JSON.stringify(value)); } catch { /* fine */ }
-  },
-  clear() {
-    try { sessionStorage.removeItem(LINK_KEY); } catch { /* fine */ }
-  },
+  set({ token, method }) { write(LINK_KEY, JSON.stringify({ token, method, savedAt: Date.now() })); },
+  clear() { write(LINK_KEY, null); },
 };

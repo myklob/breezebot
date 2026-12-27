@@ -1,11 +1,12 @@
 // The dashboard. The status pill is the point of the whole app: one verb,
 // then the reasons for it directly underneath.
 import { api } from "../api.js";
-import { h, mount, stepper, toast } from "../dom.js";
+import { h, mount, remount, stepper, toast } from "../dom.js";
 import { ago, aqiFeel, dewPointFeel, fmtNum, fmtTemp, fmtTime, fmtWeekday, humanizeTimes } from "../format.js";
-import { headline, reasoningChips } from "../gates.js";
+import { headline, indoorNow, reasoningChips } from "../gates.js";
 import { icon } from "../icons.js";
-import { installHint, isHosted, loadPrefs, state } from "../state.js";
+import { loadPrefs } from "../prefs.js";
+import { installHint, isHosted, state } from "../state.js";
 import { timelineChart } from "../chart.js";
 import { chosenChannels } from "../widgets.js";
 
@@ -26,7 +27,7 @@ function metric(label, value, unit, sub, { tone = "", onClick = null, hint = nul
     h("div", { class: `metric-sub ${tone}` }, sub),
   ];
   return onClick
-    ? h("button", { type: "button", class: "metric", onClick, "aria-label": `${label}: ${value}${unit}. ${sub}. Change` }, children)
+    ? h("button", { type: "button", class: "metric", onClick, dataset: { key: label }, "aria-label": `${label}: ${value}${unit}. ${sub}. Change` }, children)
     : h("div", { class: "metric" }, children);
 }
 
@@ -39,23 +40,29 @@ function trend(forecast) {
 
 function indoorDialog(current, onSaved) {
   let value = Math.round(current * 2) / 2;
+  // A toast would be hidden behind the dialog, so what went wrong is said here.
+  const failure = h("div", { role: "alert" });
   const dialog = h("dialog", { class: "sheet" },
     h("h2", null, "Indoor temperature"),
     h("p", null, "What does your thermostat say right now? BreezeBot uses this to decide whether opening up is worth it."),
     h("div", { style: { textAlign: "center", marginBottom: "18px" } },
       stepper(value, { min: 40, max: 100, step: 0.5, label: "indoor temperature" }, (v) => { value = v; })),
+    failure,
     h("div", { class: "btn-row" },
       h("button", { type: "button", class: "btn btn-ghost", onClick: () => dialog.close() }, "Cancel"),
       h("button", {
         type: "button", class: "btn btn-primary",
         onClick: async () => {
+          mount(failure);
           try {
             await api.setIndoor(value);
-            dialog.close();
-            onSaved();
           } catch (error) {
-            toast(error.detail || "Couldn't save that.", "error");
+            mount(failure, h("div", { class: "notice error" }, icon("alert", 16),
+              h("span", null, error.detail || "Couldn't save that.")));
+            return;
           }
+          dialog.close();
+          onSaved();
         },
       }, "Save"),
     ),
@@ -98,10 +105,15 @@ function headsUp(status) {
 function metrics(status, prefs, refresh) {
   const out = status.outdoor;
   const indoor = status.indoor || {};
-  const manual = prefs.indoor?.source === "manual";
+  // What someone typed in, or stands in for a sensor that isn't answering.
+  const guess = indoor.source === "fallback";
+  const typed = guess || prefs.indoor?.source === "manual";
   let indoorSub = "from your sensor";
   let indoorTone = "";
-  if (manual) {
+  if (guess) {
+    indoorSub = `sensor not answering. ${indoor.updated_at ? "Tap to update" : "Tap to set it"}`;
+    indoorTone = "warn";
+  } else if (typed) {
     if (!indoor.updated_at) {
       indoorSub = "a guess. Tap to set it";
       indoorTone = "warn";
@@ -109,7 +121,8 @@ function metrics(status, prefs, refresh) {
       // Measure against the server's clock, which is the one that stamped it.
       const now = new Date(status.now).getTime();
       const hours = (now - new Date(indoor.updated_at).getTime()) / 3_600_000;
-      indoorSub = `set ${ago(indoor.updated_at, now)}`;
+      const { f: estimate, estimated } = indoorNow(status);
+      indoorSub = `${estimated ? `about ${fmtNum(estimate)}° by now, ` : ""}set ${ago(indoor.updated_at, now)}`;
       if (hours > STALE_INDOOR_HOURS) { indoorSub += ". Tap to update"; indoorTone = "warn"; }
     }
   }
@@ -121,8 +134,8 @@ function metrics(status, prefs, refresh) {
     metric("Outdoor", fmtNum(out?.temp_f), "°F", out ? trend(status.forecast) : "no forecast"),
     metric("Indoor", fmtTemp(indoor.temperature_f), "°F", indoorSub, {
       tone: indoorTone,
-      onClick: manual ? () => indoorDialog(indoor.temperature_f ?? 72, refresh) : null,
-      hint: manual ? h("span", { "aria-hidden": "true" }, "edit") : null,
+      onClick: typed ? () => indoorDialog(indoor.temperature_f ?? 72, refresh) : null,
+      hint: typed ? h("span", { "aria-hidden": "true" }, "edit") : null,
     }),
     metric("Dew point", fmtNum(out?.dew_point_f), "°F", dew.text, { tone: dew.tone }),
     metric("Air quality", hasAqi ? fmtNum(out.aqi) : "–", "AQI", air.text, { tone: air.tone }),
@@ -132,7 +145,7 @@ function metrics(status, prefs, refresh) {
 function chartCard(status) {
   return h("section", { class: "strip-card" },
     h("div", { class: "label strip-title" }, "Next 24 hours"),
-    timelineChart(status.timeline, { timeZone: status.timezone, target: status.today?.target_f }),
+    timelineChart(status.timeline, { timeZone: status.timezone, target: status.target_f ?? status.today?.target_f }),
     h("div", { class: "legend", "aria-hidden": "true" },
       h("span", null, h("i", { class: "l-in" }), "Indoor (projected)"),
       h("span", null, h("i", { class: "l-out" }), "Outdoor"),
@@ -145,7 +158,7 @@ function chartCard(status) {
 function nudges(prefs, repaint) {
   const cards = [];
   if (!chosenChannels(prefs).length) {
-    cards.push(h("a", { class: "menu-item", href: "#/settings/notifications" },
+    cards.push(h("a", { class: "menu-item", href: "#/settings/notifications", dataset: { key: "notify" } },
       h("div", { class: "toggle-icon" }, icon("bell")),
       h("div", { class: "toggle-text" },
         h("div", { class: "toggle-title" }, "Turn on notifications"),
@@ -157,7 +170,7 @@ function nudges(prefs, repaint) {
     cards.push(h("div", { class: "card install-hint" },
       h("p", null, "Install BreezeBot so it opens like an app."),
       h("button", {
-        type: "button", class: "btn btn-small btn-primary",
+        type: "button", class: "btn btn-small btn-primary", dataset: { key: "install" },
         onClick: async () => {
           const prompt = installPrompt;
           installPrompt = null;
@@ -167,7 +180,7 @@ function nudges(prefs, repaint) {
         },
       }, "Install"),
       h("button", {
-        type: "button", class: "btn btn-small btn-ghost", "aria-label": "Dismiss",
+        type: "button", class: "btn btn-small btn-ghost", "aria-label": "Dismiss", dataset: { key: "dismiss" },
         onClick: () => { installHint.dismiss(); repaint(); },
       }, "Not now"),
     ));
@@ -216,7 +229,7 @@ export async function renderDashboard(root) {
     title.replaceChildren(fmtWeekday(status.now, status.timezone), ", ",
       h("em", null, fmtTime(status.now, status.timezone)));
     where.textContent = status.location?.address || "";
-    mount(body, h("div", { class: "dash" },
+    remount(body, h("div", { class: "dash" },
       h("div", { class: "dash-col" },
         statusPill(status),
         chipRow(status, prefs),
@@ -233,7 +246,7 @@ export async function renderDashboard(root) {
 
   async function refresh() {
     try {
-      const [status, prefs] = await Promise.all([api.status(), loadPrefs()]);
+      const [status, prefs] = await Promise.all([api.status(), loadPrefs(true)]);
       if (stopped) return;
       if (status.needs_onboarding) { location.hash = "#/welcome"; return; }
       last = status;

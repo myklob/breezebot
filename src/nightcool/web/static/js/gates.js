@@ -15,6 +15,22 @@ export function opensLater(status) {
   return new Date(d.open_at).getTime() - new Date(status.now).getTime() > SOON_MS;
 }
 
+/** True once the windows should be open, as far as BreezeBot knows. After
+ *  "open the windows at 10 PM" they are still shut until 10. */
+export function windowsOpenNow(status) {
+  const windows = status.windows_state || {};
+  if (windows.last_action !== "open") return false;
+  return !windows.opens_at || new Date(windows.opens_at).getTime() <= new Date(status.now).getTime();
+}
+
+/** The indoor temperature the advice is based on: {f, estimated}. A typed-in
+ *  reading goes out of date, so BreezeBot works out where it has got to. */
+export function indoorNow(status) {
+  const { temperature_f: read, estimate_f: estimate } = status.indoor || {};
+  const known = estimate !== null && estimate !== undefined;
+  return { f: known ? estimate : read, estimated: known && Math.abs(estimate - read) >= 1 };
+}
+
 /**
  * The headline for the status pill.
  * Returns {tone, urgent, eyebrow, title, reason}; tone is one of
@@ -22,7 +38,7 @@ export function opensLater(status) {
  */
 export function headline(status) {
   const d = status.decision || {};
-  const windowsOpen = status.windows_state?.last_action === "open";
+  const windowsOpen = windowsOpenNow(status);
   const base = { reason: humanizeTimes(d.reason), urgent: false };
 
   if (d.action === "open") {
@@ -120,12 +136,12 @@ export function reasoningChips(status, prefs) {
   const chips = [];
   if (!out) return chips;
 
-  const indoor = status.indoor?.temperature_f;
+  const { f: indoor, estimated } = indoorNow(status);
   const p = prefs?.prefs || {};
   const warnings = prefs?.warnings || {};
   const gating = prefs?.gating || {};
-  const target = status.today?.target_f;
-  const windowsOpen = status.windows_state?.last_action === "open";
+  const target = status.target_f ?? status.today?.target_f;
+  const windowsOpen = windowsOpenNow(status);
 
   if (indoor !== null && indoor !== undefined) {
     // Once the windows are open the engine only asks that outside stays
@@ -145,7 +161,7 @@ export function reasoningChips(status, prefs) {
     }
     const cooler = outsideTemp < indoor - margin;
     chips.push({
-      label: `${fmtNum(outsideTemp)}° outside${when}, ${fmtTemp(indoor)}° inside`,
+      label: `${fmtNum(outsideTemp)}° outside${when}, ${estimated ? `about ${fmtNum(indoor)}` : fmtTemp(indoor)}° inside`,
       state: cooler ? "ok" : "bad",
       detail: cooler
         ? "Outside is cooler than inside by enough to be worth it."
@@ -155,7 +171,7 @@ export function reasoningChips(status, prefs) {
       chips.push({
         label: indoor > target ? `${fmtTemp(indoor - target)}° above target` : `At your ${fmtNum(target)}° target`,
         state: indoor > target ? "info" : "ok",
-        detail: `Tonight's target is ${fmtNum(target)}°F.`,
+        detail: `The target is ${fmtNum(target)}°F.`,
       });
     }
   }
