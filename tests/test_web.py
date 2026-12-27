@@ -742,6 +742,7 @@ def test_put_a_new_place_forgets_what_was_remembered_about_the_old_one(make_app,
             "point": "39.7400,-104.9900",
             "metadata": {"forecast_hourly": HOURLY_URL, "grid_data": GRID_URL, "timezone": "America/Denver"},
         },
+        "aqi_cache": {"39.74,-104.99": {"fetched_at": 0, "error": "old"}},
         "indoor_temp_f": 70.0,
     })
     client, _ = make_app(make_config(location=Location(address="1 Main St, Denver CO")))
@@ -754,6 +755,7 @@ def test_put_a_new_place_forgets_what_was_remembered_about_the_old_one(make_app,
     state = read_state(state_path)
     assert "location_cache" not in state
     assert "nws_cache" not in state
+    assert "aqi_cache" not in state
     assert state["indoor_temp_f"] == 70.0
 
 
@@ -963,6 +965,9 @@ def test_onboarded_flag_needs_no_config_file(make_app):
         ({"windows": [{"id": "a", "name": "A"}, {"id": "a", "name": "Also A"}]}, "window ids must be unique"),
         ({"windows": [{"name": "No id"}]}, "id"),
         ({"notifications": {"services": ["ntfy"]}}, "ntfy_topic"),
+        ({"notifications": {"ntfy_topic": "my windows"}}, "ntfy_topic"),
+        ({"notifications": {"ntfy_topic": "w" * 65}}, "ntfy_topic"),
+        ({"notifications": {"ntfy_topic": 5}}, "ntfy_topic"),
         ({"notifications": {"services": ["pushover"]}}, "pushover"),
         ({"notifications": {"services": ["email"], "email": {"smtp_host": "smtp.example.com"}}}, "email"),
         ({"notifications": {"services": ["carrier_pigeon"]}}, "services"),
@@ -997,6 +1002,19 @@ def test_a_refused_change_does_not_mark_setup_as_done(make_app, state_path):
 
     assert response.status_code == 422
     assert not read_state(state_path).get("onboarded")
+
+
+@pytest.mark.parametrize("method, path, body, mentions", [
+    ("POST", "/api/indoor-temp", {"temperature_f": 500}, "temperature_f"),
+    ("POST", "/api/indoor-temp", {}, "temperature_f"),
+    ("GET", "/api/history?days=0", None, "days"),
+])
+def test_every_refused_input_is_explained_in_one_sentence(make_app, method, path, body, mentions):
+    client, _ = make_app()
+    response = client.request(method, path, json=body)
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, str) and detail.startswith(f"{mentions}: "), detail
 
 
 @pytest.mark.parametrize("body", [{"schedule": ["mon"]}, {"windows": "all of them"}, {"prefs": 3}])

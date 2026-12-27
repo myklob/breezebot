@@ -76,17 +76,24 @@ export async function currentSubscription() {
 }
 
 /**
+ * Ask the person to allow notifications. Comes first, before anything is
+ * saved: some browsers only show the prompt straight after a tap, and after
+ * a "no" there is nothing to switch on.
+ */
+export async function askToNotify() {
+  const support = pushSupport();
+  if (!support.supported) throw new Error(support.reason);
+  if ((await Notification.requestPermission()) !== "granted") {
+    throw new Error("Notifications weren't allowed, so there's nothing to send to this device.");
+  }
+}
+
+/**
  * Subscribe this browser. The backend must already have web push switched
  * on (that is what creates its signing key).
  */
 export async function enablePush() {
-  const support = pushSupport();
-  if (!support.supported) throw new Error(support.reason);
   const reg = await ready();
-  const permission = await Notification.requestPermission();
-  if (permission !== "granted") {
-    throw new Error("Notifications weren't allowed, so there's nothing to send to this device.");
-  }
   const { public_key: publicKey } = await api.pushKey();
   const wanted = keyBytes(publicKey);
 
@@ -110,11 +117,18 @@ export async function enablePush() {
 /** Stop push on this browser only. */
 export async function disablePush() {
   const subscription = await currentSubscription();
-  if (!subscription) return false;
+  if (!subscription) return;
+  // The server first: if it can't be told, nothing has changed, and the app
+  // doesn't go on counting a browser that no longer listens.
+  await api.pushUnsubscribe(subscription.endpoint);
+  await subscription.unsubscribe();
+}
+
+/** Stop push in the browser alone, for when there is no telling the server. */
+export async function forgetSubscription() {
   try {
-    await api.pushUnsubscribe(subscription.endpoint);
-  } finally {
-    await subscription.unsubscribe();
+    await (await currentSubscription())?.unsubscribe();
+  } catch (error) {
+    console.warn("Could not stop this browser's notifications:", error);
   }
-  return true;
 }

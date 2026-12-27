@@ -25,6 +25,8 @@ a { color: var(--accent); }
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* A heading is given focus when its screen opens, but there is nothing to press. */
+[tabindex="-1"]:focus-visible { outline: none; }
 
 .sr-only {
   position: absolute; width: 1px; height: 1px; overflow: hidden;
@@ -210,6 +212,7 @@ select.input { appearance: none; padding-right: 34px;
   border: 1px solid var(--border);
   background: var(--bg-card);
   font-size: 13px; color: var(--text-secondary);
+  overflow-wrap: anywhere;   /* An address or a file path can be wider than a phone. */
 }
 .notice svg { flex-shrink: 0; margin-top: 2px; }
 .notice.error { border-color: rgba(232, 128, 128, 0.45); color: var(--danger); background: rgba(232, 128, 128, 0.07); }
@@ -418,6 +421,11 @@ select.input { appearance: none; padding-right: 34px;
 }
 button.day-row:hover { border-color: var(--border-strong); }
 .day-row.editing { border-color: var(--accent); background: var(--bg-elevated); flex-wrap: wrap; }
+.day-head {
+  flex: 1 1 100%;
+  display: flex; align-items: center; gap: 12px;
+  padding: 0; border: none; background: none; color: inherit; text-align: left;
+}
 .day-label {
   font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
   color: var(--text-secondary); width: 34px;
@@ -531,6 +539,7 @@ button.day-row:hover { border-color: var(--border-strong); }
   padding: 10px 12px; border-radius: var(--radius-sm);
   background: rgba(244, 196, 122, 0.06); border: 1px solid rgba(244, 196, 122, 0.25);
   font-size: 13px; color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 .heads-up svg { color: var(--accent); flex-shrink: 0; margin-top: 2px; }
 
@@ -543,7 +552,7 @@ button.metric:hover { border-color: var(--border-strong); }
 .metric-label { margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; }
 .metric-val { font-family: var(--font-display); font-size: 24px; font-weight: 500; line-height: 1.2; }
 .metric-val .unit { font-family: var(--font-body); font-size: 12px; color: var(--text-muted); font-weight: 400; margin-left: 2px; }
-.metric-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.metric-sub { font-size: 11px; color: var(--text-secondary); margin-top: 2px; overflow-wrap: anywhere; }
 .metric-sub.ok { color: var(--success); }
 .metric-sub.bad { color: var(--danger); }
 .metric-sub.warn { color: var(--accent); }
@@ -594,9 +603,14 @@ button.metric:hover { border-color: var(--border-strong); }
 }
 .setting-line:first-child { border-top: none; padding-top: 0; }
 .setting-line:last-child { padding-bottom: 0; }
-.setting-line .text { flex: 1; min-width: 0; }
+.setting-line .text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .setting-line .name { font-size: 14px; font-weight: 500; }
 .setting-line .desc { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+
+/* Two time fields don't fit beside the text on a phone. */
+.time-range .setting-line { flex-wrap: wrap; }
+.time-range .text { flex: 1 1 200px; }
+.time-range .times { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
 .window-card { display: grid; gap: 10px; }
 .window-card .head { display: flex; gap: 8px; align-items: center; }

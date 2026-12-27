@@ -1066,6 +1066,20 @@ def test_opening_again_needs_the_reading_clearly_back_inside_its_limit(cause, ne
     assert action(near, cause, open_windows=["w"]).action == "open"
 
 
+def test_a_sector_whose_margin_covers_the_circle_waits_in_any_wind():
+    """Blocked from 20 round to 340: with the margin at both ends no direction
+    is clear. The two ends must not pass each other and leave a gap."""
+    warnings = WarningPrefs(bad_wind_sector_deg=(20.0, 340.0))
+    for direction in (0.0, 5.0, 355.0):
+        for closed_for, action in ((None, "open"), ("wind", "close")):
+            forecast = _forecast([62] * 6, wind_direction_deg=direction)
+            decision = decide(
+                NIGHT_8PM, _every_day(), 71.0, forecast, None,
+                windows=[make_window()], warnings=warnings, closed_for=closed_for,
+            )
+            assert decision.action == action, (direction, closed_for)
+
+
 def test_a_close_stops_mattering_after_six_hours():
     state = WindowState(
         "close", NIGHT_8PM, last_close_cause="rain", last_close_at=NIGHT_8PM

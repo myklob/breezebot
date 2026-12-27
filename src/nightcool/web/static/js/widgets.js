@@ -1,42 +1,14 @@
 // Editors used by both onboarding and settings: comfort presets, the weekly
 // schedule, notification channels, and the optional warnings.
 import { api } from "./api.js";
-import { h, mount, setToggle, stepper, toast, toggle } from "./dom.js";
+import { h, mount, remount, setToggle, stepper, toast, toggle } from "./dom.js";
 import { DAYS, fmtClock, fmtNum } from "./format.js";
 import { icon } from "./icons.js";
-import { currentSubscription, disablePush, enablePush, pushSupport } from "./push.js";
-import { isHosted, loadPrefs, savePrefs, state } from "./state.js";
-
-/** Run `fn` after the person stops changing things for a moment. */
-export function debounce(fn, ms = 450) {
-  let timer = null;
-  let pending = null;
-  const run = () => {
-    timer = null;
-    const args = pending;
-    pending = null;
-    fn(...args);
-  };
-  const wrapped = (...args) => {
-    pending = args;
-    clearTimeout(timer);
-    timer = setTimeout(run, ms);
-  };
-  wrapped.flush = () => {
-    if (timer !== null) { clearTimeout(timer); run(); }
-  };
-  return wrapped;
-}
-
-/** Save a settings patch, showing the server's explanation if it refuses. */
-export async function save(patch) {
-  try {
-    return await savePrefs(patch);
-  } catch (error) {
-    toast(error.detail || "Couldn't save that.", "error", 5000);
-    throw error;
-  }
-}
+import { loadPrefs, save, saver } from "./prefs.js";
+import {
+  askToNotify, currentSubscription, disablePush, enablePush, forgetSubscription, pushSupport,
+} from "./push.js";
+import { isHosted, state } from "./state.js";
 
 // ---- Comfort presets --------------------------------------------------------
 
@@ -58,6 +30,7 @@ export function presetPicker(presets, selected, onPick) {
     const card = h("button", {
       type: "button", class: "comfort-card", role: "radio",
       "aria-checked": preset.key === selected ? "true" : "false",
+      dataset: { key: preset.key },
       onClick: () => {
         cards.forEach((c) => c.setAttribute("aria-checked", c === card ? "true" : "false"));
         onPick(preset.key);
@@ -88,9 +61,10 @@ function dayMeta(day) {
 /**
  * Seven rows; tap one to edit it in place. `onChange` gets a partial
  * schedule ({mon: {target_f: 70}}) every time something changes.
+ * Returns {el, show}: `show(schedule)` puts other values in the rows.
  */
 export function scheduleEditor(schedule, onChange) {
-  const local = structuredClone(schedule);
+  let local = structuredClone(schedule);
   // Remember a leave time while "home all day" is on, so turning it back
   // off restores what was there.
   const remembered = Object.fromEntries(DAYS.map(([key]) => [key, local[key].leave_at || DEFAULT_LEAVE]));
@@ -118,6 +92,7 @@ export function scheduleEditor(schedule, onChange) {
       type: "button",
       class: `day-row ${day.home_all_day ? "home" : ""}`,
       "aria-expanded": "false",
+      dataset: { key },
       "aria-label": `${long}: target ${fmtNum(day.target_f)}°F, ${dayMeta(day)}. Edit`,
       onClick: () => { openDay = key; paint(); },
     }, summaryNodes(key, short));
@@ -127,9 +102,9 @@ export function scheduleEditor(schedule, onChange) {
     const day = local[key];
     const row = h("div", { class: `day-row editing ${day.home_all_day ? "home" : ""}` });
     const head = h("button", {
-      type: "button", "aria-expanded": "true", "aria-label": `${long}. Done editing`,
-      style: { display: "contents", background: "none", border: "none", color: "inherit", textAlign: "left" },
-      onClick: () => { openDay = null; paint(); },
+      type: "button", class: "day-head", "aria-expanded": "true", "aria-label": `${long}. Done editing`,
+      dataset: { key },
+      onClick: () => { openDay = null; paint(key); },
     });
     const repaintHead = () => {
       mount(head, summaryNodes(key, short));
@@ -139,7 +114,7 @@ export function scheduleEditor(schedule, onChange) {
 
     const time = h("input", {
       type: "time", class: "input input-small", value: day.leave_at || remembered[key],
-      "aria-label": `${long} leave time`,
+      "aria-label": `${long} leave time`, dataset: { key: `${key} leave` },
       onChange: (e) => {
         if (!e.target.value) return;
         change(key, { leave_at: e.target.value, home_all_day: false });
@@ -168,7 +143,7 @@ export function scheduleEditor(schedule, onChange) {
       timeLine,
       h("div", { class: "line" },
         h("button", {
-          type: "button", class: "link-btn small",
+          type: "button", class: "link-btn small", dataset: { key: "every day" },
           onClick: () => {
             const source = local[key];
             const patch = {};
@@ -186,19 +161,22 @@ export function scheduleEditor(schedule, onChange) {
             paint();
           },
         }, "Use this for every day"),
-        h("button", { type: "button", class: "btn btn-small", onClick: () => { openDay = null; paint(); } }, "Done"),
+        h("button", { type: "button", class: "btn btn-small", onClick: () => { openDay = null; paint(key); } }, "Done"),
       ),
     );
     row.append(head, editor);
     return row;
   }
 
-  function paint() {
-    mount(wrap, DAYS.map(([key, short, long]) =>
-      (key === openDay ? openRow(key, short, long) : closedRow(key, short, long))));
+  function paint(focusKey = null) {
+    remount(wrap, DAYS.map(([key, short, long]) =>
+      (key === openDay ? openRow(key, short, long) : closedRow(key, short, long))), focusKey);
   }
   paint();
-  return wrap;
+  return {
+    el: wrap,
+    show(next) { local = structuredClone(next); paint(); },
+  };
 }
 
 // ---- Optional warnings ------------------------------------------------------
@@ -248,10 +226,18 @@ const DEFAULT_SECTOR = [270, 0];
  * Rain, gusts, wind direction, humid air, air quality. All optional and off
  * until someone turns them on; each saves as it is changed.
  */
-export function warningToggles(prefs) {
-  const w = prefs.warnings;
-  const g = prefs.gating;
-  const later = debounce((patch) => { save(patch).catch(() => {}); });
+export function warningToggles() {
+  const wrap = h("div", null);
+  // Switches and limits go through one saver, so a switch turned off right
+  // after its limit was changed stays off.
+  const changes = saver({ onFailed: paint });
+  function paint() { remount(wrap, warningRows(changes)); }
+  paint();
+  return wrap;
+}
+
+function warningRows(changes) {
+  const { warnings: w, gating: g } = changes.view();
 
   let sector = w.bad_wind_sector_deg
     ? [nearestPoint(w.bad_wind_sector_deg[0]), nearestPoint(w.bad_wind_sector_deg[1])]
@@ -259,45 +245,45 @@ export function warningToggles(prefs) {
   let dewLimit = g.max_dew_point_f ?? DEFAULT_DEW_POINT_F;
   let aqiLimit = g.max_aqi ?? DEFAULT_MAX_AQI;
 
-  return h("div", null,
+  return [
     switchRow({
       iconName: "rain",
       title: "Rain coming",
       desc: "Skip windows that are open to the weather when rain is likely.",
       on: w.warn_on_rain,
-      onToggle: (on) => save({ warnings: { warn_on_rain: on } }),
+      onToggle: (on) => changes.now({ warnings: { warn_on_rain: on } }),
       extra: h("div", { class: "line", style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" } },
         h("span", null, "Skip when the chance of rain is over"),
         stepper(w.max_rain_chance_pct, { min: 5, max: 95, step: 5, unit: "%", label: "rain chance limit" },
-          (value) => later({ warnings: { max_rain_chance_pct: value } }))),
+          (value) => changes.later({ warnings: { max_rain_chance_pct: value } }))),
     }),
     switchRow({
       iconName: "wind",
       title: "High wind gusts",
       desc: "Skip windows with loose papers or light curtains nearby when it's gusty.",
       on: w.warn_on_gusts,
-      onToggle: (on) => save({ warnings: { warn_on_gusts: on } }),
+      onToggle: (on) => changes.now({ warnings: { warn_on_gusts: on } }),
       extra: h("div", { class: "line", style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" } },
         h("span", null, "Skip when gusts are over"),
         stepper(w.max_gust_mph, { min: 5, max: 60, step: 1, unit: " mph", label: "gust limit" },
-          (value) => later({ warnings: { max_gust_mph: value } }))),
+          (value) => changes.later({ warnings: { max_gust_mph: value } }))),
     }),
     switchRow({
       iconName: "compass",
       title: "Bad wind direction",
       desc: "Keep closed when the wind blows from a direction you'd rather not breathe: smoke, a busy road, a neighbor's grill.",
       on: w.bad_wind_sector_deg !== null,
-      onToggle: (on) => save({ warnings: { bad_wind_sector_deg: on ? sector : null } }),
+      onToggle: (on) => changes.now({ warnings: { bad_wind_sector_deg: on ? sector : null } }),
       extra: h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
         h("span", null, "Wind from"),
         compassSelect(sector[0], "Sector starts at", (deg) => {
           sector = [deg, sector[1]];
-          later({ warnings: { bad_wind_sector_deg: sector } });
+          changes.later({ warnings: { bad_wind_sector_deg: sector } });
         }),
         h("span", null, "clockwise through"),
         compassSelect(sector[1], "Sector ends at", (deg) => {
           sector = [sector[0], deg];
-          later({ warnings: { bad_wind_sector_deg: sector } });
+          changes.later({ warnings: { bad_wind_sector_deg: sector } });
         }),
       ),
     }),
@@ -306,12 +292,12 @@ export function warningToggles(prefs) {
       title: "Humid air",
       desc: "Cool but muggy air isn't worth letting in: a 70°F night with a 70°F dew point feels like a swamp, and the damp stays in the house.",
       on: g.max_dew_point_f !== null,
-      onToggle: (on) => save({ gating: { max_dew_point_f: on ? dewLimit : null } }),
+      onToggle: (on) => changes.now({ gating: { max_dew_point_f: on ? dewLimit : null } }),
       extra: h("div", { class: "line", style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" } },
         h("span", null, "Keep closed when the dew point is over"),
         stepper(dewLimit, { min: 45, max: 75, step: 1, label: "dew point limit" }, (value) => {
           dewLimit = value;
-          later({ gating: { max_dew_point_f: value } });
+          changes.later({ gating: { max_dew_point_f: value } });
         })),
     }),
     switchRow({
@@ -319,33 +305,42 @@ export function warningToggles(prefs) {
       title: "Air quality and smoke",
       desc: "Keep closed when the outdoor air is unhealthy. Worth having during wildfire season.",
       on: g.max_aqi !== null,
-      onToggle: (on) => save({ gating: { max_aqi: on ? aqiLimit : null } }),
+      onToggle: (on) => changes.now({ gating: { max_aqi: on ? aqiLimit : null } }),
       extra: h("div", null,
         h("div", { class: "line", style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" } },
           h("span", null, "Keep closed when the AQI is over"),
           stepper(aqiLimit, { min: 50, max: 300, step: 10, unit: " AQI", label: "air quality limit" }, (value) => {
             aqiLimit = value;
-            later({ gating: { max_aqi: value } });
+            changes.later({ gating: { max_aqi: value } });
           })),
         h("p", { class: "muted small", style: { marginTop: "8px" } },
           "50 and under is good air; over 100 is unhealthy for sensitive groups; over 150 is unhealthy for everyone."),
       ),
     }),
-  );
+  ];
 }
 
 // ---- Notification channels --------------------------------------------------
 
 const hiddenChannel = (name) => name === "console";
 
-/** The channels someone has actually chosen (the console fallback isn't one). */
+const CHANNEL_NAMES = { web_push: "browser", ntfy: "ntfy", pushover: "Pushover", email: "email" };
+export const channelName = (name) => CHANNEL_NAMES[name] || name;
+
+const switchedOn = (prefs) => (prefs.notifications.services || []).filter((name) => !hiddenChannel(name));
+
+/** The channels that reach someone. The console fallback doesn't, and nor
+ *  does browser push once the last browser signed up for it is gone. */
 export function chosenChannels(prefs) {
-  return (prefs.notifications.services || []).filter((name) => !hiddenChannel(name));
+  const browsers = prefs.notifications.web_push?.subscriptions || 0;
+  return switchedOn(prefs).filter((name) => name !== "web_push" || browsers > 0);
 }
 
-function servicesWith(name, on) {
-  const n = state.prefs.notifications;
-  const chosen = new Set(chosenChannels(state.prefs));
+/** The channel list with one more, or one fewer. Always worked out from
+ *  settings that were just loaded: see `save` in prefs.js. */
+function servicesWith(prefs, name, on) {
+  const n = prefs.notifications;
+  const chosen = new Set(switchedOn(prefs));
   if (on) chosen.add(name); else chosen.delete(name);
   const list = [...chosen];
   // The self-hosted daemon always needs somewhere to write; with nothing
@@ -353,6 +348,22 @@ function servicesWith(name, on) {
   if (!list.length && (n.available || []).includes("console")) return ["console"];
   return list;
 }
+
+/** Switch a channel on or off, along with any `settings` it needs. */
+function setChannel(name, on, settings = {}) {
+  return save((prefs) => ({ notifications: { ...settings, services: servicesWith(prefs, name, on) } }));
+}
+
+/** With the last browser gone, the channel goes off too: it would tell nobody. */
+async function dropUnusedPush() {
+  const fresh = await loadPrefs(true);
+  if (!fresh.notifications.web_push?.subscriptions && switchedOn(fresh).includes("web_push")) {
+    await setChannel("web_push", false);
+  }
+}
+
+// What ntfy accepts, and so do both backends.
+const NTFY_TOPIC = /^[A-Za-z0-9_-]{1,64}$/;
 
 function suggestTopic() {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
@@ -383,34 +394,51 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
     const others = n.web_push?.subscriptions || 0;
     const desc = h("div", { class: "toggle-desc" },
       support.supported ? "Notifications on this device, through your browser." : support.reason);
+
+    // Several requests each way, so a second tap waits for the first to be done.
+    let working = null;
+    function inTurn(job) {
+      // Straight away if possible: browsers only ask for permission after a tap.
+      const mine = working ? working.then(job) : job();
+      working = mine;
+      mine.then(() => { if (working === mine) working = null; });
+      return mine;
+    }
+
     const row = switchRow({
       iconName: "bell",
       title: "This device",
       desc,
       on: false,
       disabled: !support.supported,
-      onToggle: async (on) => {
+      onToggle: (on, el) => inTurn(async () => {
         try {
           if (on) {
-            if (!isOn("web_push")) await save({ notifications: { services: servicesWith("web_push", true) } });
-            await enablePush();
+            await askToNotify();
+            try {
+              await setChannel("web_push", true);
+              await enablePush();
+            } catch (error) {
+              // Leave nothing half on.
+              await disablePush().catch(forgetSubscription);
+              await dropUnusedPush().catch(() => {});
+              throw error;
+            }
             toast("Notifications are on for this device.");
           } else {
             await disablePush();
-            const fresh = await loadPrefs(true);
-            if ((fresh.notifications.web_push?.subscriptions || 0) === 0 && isOn("web_push")) {
-              await save({ notifications: { services: servicesWith("web_push", false) } });
-            }
+            await dropUnusedPush();
           }
           await loadPrefs(true);
-          changed();
         } catch (error) {
-          if (!(error instanceof Error && error.name === "ApiError")) {
-            toast(error.message || "Couldn't turn on notifications.", "error", 6000);
+          if (!error.reported && error.status !== 401) {
+            toast(error.message || "Couldn't change notifications on this device.", "error", 6000);
           }
-          throw error;
+          // Part of it may have worked, so ask the browser instead of assuming.
+          setToggle(el, Boolean(await currentSubscription()));
         }
-      },
+        if (state.prefs) changed();
+      }),
     });
     const control = row.querySelector(".toggle");
     if (support.supported) {
@@ -426,28 +454,39 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
   }
 
   function ntfyRow() {
-    const n = prefs().notifications;
-    let topic = n.ntfy_topic || suggestTopic();
+    const storedTopic = () => prefs()?.notifications.ntfy_topic;
     const topicInput = h("input", {
-      class: "input", value: topic, spellcheck: "false", autocapitalize: "off", autocomplete: "off",
-      "aria-label": "ntfy topic",
-      onChange: async (e) => {
-        const next = e.target.value.trim();
-        if (!next) { e.target.value = topic; return; }
-        topic = next;
-        if (isOn("ntfy")) { await save({ notifications: { ntfy_topic: topic } }).catch(() => {}); changed(); }
+      class: "input", value: storedTopic() || suggestTopic(),
+      spellcheck: "false", autocapitalize: "off", autocomplete: "off", "aria-label": "ntfy topic",
+      onChange: () => {
+        topicInput.value = topicInput.value.trim() || storedTopic() || suggestTopic();
+        if (row.querySelector(".toggle").getAttribute("aria-checked") !== "true") return;   // Goes with the switch.
+        store(save({ notifications: { ntfy_topic: topicInput.value } })).catch(() => {});
       },
     });
-    return switchRow({
+    // Once every save is answered, show the topic alerts really go to, unless
+    // the field has been edited again since.
+    let saving = 0;
+    async function store(saved) {
+      const shown = topicInput.value;
+      saving += 1;
+      try {
+        await saved;
+      } finally {
+        saving -= 1;
+        if (!saving && storedTopic() && topicInput.value === shown) topicInput.value = storedTopic();
+      }
+      changed();
+    }
+    const row = switchRow({
       iconName: "megaphone",
       title: "ntfy",
       desc: "A free, open-source notification app. No account needed.",
       on: isOn("ntfy"),
-      onToggle: async (on) => {
-        await save({ notifications: on
-          ? { services: servicesWith("ntfy", true), ntfy_topic: topic }
-          : { services: servicesWith("ntfy", false) } });
-        changed();
+      onToggle: (on) => {
+        // A name ntfy won't take can't be put right while the field is hidden.
+        if (on && !NTFY_TOPIC.test(topicInput.value)) topicInput.value = suggestTopic();
+        return store(setChannel("ntfy", on, on ? { ntfy_topic: topicInput.value } : {}));
       },
       extra: h("div", null,
         h("p", { style: { marginBottom: "8px" } },
@@ -455,6 +494,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
         topicInput,
       ),
     });
+    return row;
   }
 
   function pushoverRow() {
@@ -468,14 +508,14 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
           : "From your Pushover dashboard: your user key, and the token of an application you create for BreezeBot."),
       user.el, token.el,
       h("button", {
-        type: "button", class: "btn btn-small",
+        type: "button", class: "btn btn-small", dataset: { key: "save pushover" },
         onClick: async () => {
           const u = user.input.value.trim();
           const t = token.input.value.trim();
           if (!u || !t) { toast("Enter both the user key and the app token.", "error"); return; }
-          await save({ notifications: {
-            services: servicesWith("pushover", true), pushover_user_key: u, pushover_app_token: t,
-          } });
+          try {
+            await setChannel("pushover", true, { pushover_user_key: u, pushover_app_token: t });
+          } catch { return; }   // Already reported.
           user.input.value = ""; token.input.value = "";
           toast("Pushover is set up.");
           paint();
@@ -493,7 +533,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
           // Nothing to save yet: the keys come first.
           return;
         }
-        await save({ notifications: { services: servicesWith("pushover", on) } });
+        await setChannel("pushover", on);
         changed();
       },
       extra: form,
@@ -510,7 +550,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
         desc: email.to_addr ? `To ${email.to_addr}. A backup: mail can take a few minutes.` : "A backup: mail can take a few minutes.",
         on: isOn("email"),
         onToggle: async (on) => {
-          await save({ notifications: { services: servicesWith("email", on) } });
+          await setChannel("email", on);
           changed();
         },
       });
@@ -531,7 +571,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
       h("div", { class: "inline-fields", style: { marginBottom: "14px" } }, host.el, port.el),
       username.el, password.el,
       h("button", {
-        type: "button", class: "btn btn-small",
+        type: "button", class: "btn btn-small", dataset: { key: "save email" },
         onClick: async () => {
           const patch = {
             to_addr: to.input.value.trim(), from_addr: from.input.value.trim() || to.input.value.trim(),
@@ -540,7 +580,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
           };
           if (!patch.to_addr || !patch.smtp_host) { toast("Enter at least an address and a mail server.", "error"); return; }
           if (password.input.value) patch.password = password.input.value;
-          await save({ notifications: { services: servicesWith("email", true), email: patch } });
+          try { await setChannel("email", true, { email: patch }); } catch { return; }   // Already reported.
           password.input.value = "";
           toast("Email is set up.");
           paint();
@@ -555,7 +595,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
       on: isOn("email"),
       onToggle: async (on) => {
         if (on && !configured) return;
-        await save({ notifications: { services: servicesWith("email", on) } });
+        await setChannel("email", on);
         changed();
       },
       extra: form,
@@ -565,7 +605,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
   const builders = { web_push: pushRow, ntfy: ntfyRow, pushover: pushoverRow, email: emailRow };
 
   function paint() {
-    mount(wrap, available().map((name) => (builders[name] ? builders[name]() : null)));
+    remount(wrap, available().map((name) => (builders[name] ? builders[name]() : null)));
   }
   paint();
   return wrap;
@@ -580,9 +620,16 @@ export function testButton() {
       try {
         const result = await api.testNotification();
         const names = (result.services || []).filter((name) => !hiddenChannel(name));
-        toast(names.length ? "Test sent. It should arrive in a few seconds." : "Test written to the BreezeBot log (no channel is switched on).");
+        const failed = result.problems || [];
+        if (failed.length) {
+          toast(names.length
+            ? `Sent by ${names.map(channelName).join(" and ")}. This didn't work: ${failed.join("; ")}`
+            : `The test didn't reach you: ${failed.join("; ")}`, "error", 9000);
+        } else {
+          toast(names.length ? "Test sent. It should arrive in a few seconds." : "No channel is switched on, so nobody was told. Switch one on above.");
+        }
       } catch (error) {
-        toast(error.detail || "The test couldn't be sent.", "error", 7000);
+        if (error.status !== 401) toast(error.detail || "The test couldn't be sent.", "error", 7000);
       } finally {
         button.disabled = false;
       }

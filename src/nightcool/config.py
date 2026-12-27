@@ -132,13 +132,11 @@ class BLESensorConfig(BaseModel):
     """A Bluetooth Low Energy thermometer (Govee/SwitchBot/ThermoPro/etc.).
 
     v1 stores the MAC and trusts a separate reader process to write its
-    most-recent reading to `cache_file`. The thermal model can also use
-    multiple BLE sources by listing extras under `extras`.
+    most-recent reading to `cache_file`.
     """
 
     mac: str | None = None
     cache_file: Path | None = None
-    extras: list["BLESensorConfig"] = Field(default_factory=list)
 
 
 class IndoorTempConfig(BaseModel):

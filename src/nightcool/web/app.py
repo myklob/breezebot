@@ -21,7 +21,7 @@ either:
 
 The endpoints the first version of the app used (/api/state, /api/forecast,
 /api/schedule, /api/geocode, /api/vapid-public, /api/subscribe,
-/api/unsubscribe) are still here and behave as before.
+/api/unsubscribe) are still here for old installs and scripts.
 
 There are no accounts: whoever can reach the port can use the app. It
 binds to loopback unless `web.host` says otherwise. `guard.py` keeps other
@@ -30,12 +30,14 @@ websites from using it through the visitor's browser.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -87,6 +89,9 @@ from .guard import Guard
 
 logger = logging.getLogger("nightcool.web")
 STATIC_DIR = Path(__file__).parent / "static"
+
+# What ntfy accepts as a topic. A name with a space in it can't be subscribed to.
+NTFY_TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 # Hours of AC runtime one night of open windows is assumed to replace.
 AC_HOURS_AVOIDED_PER_NIGHT = 6.0
@@ -320,6 +325,11 @@ def _apply_notifications(cfg: AppConfig, patch: dict[str, Any]) -> None:
         for k in ("services", "ntfy_topic", "ntfy_server", "pushover_user_key", "pushover_app_token")
         if k in patch
     }
+    topic = simple.get("ntfy_topic")
+    if topic and not (isinstance(topic, str) and NTFY_TOPIC_RE.fullmatch(topic)):
+        raise ValueError(
+            "notifications.ntfy_topic: use up to 64 letters, digits, hyphens or underscores"
+        )
     merged = {**current, **simple}
     if isinstance(patch.get("email"), dict):
         email_patch = {
@@ -399,6 +409,15 @@ def create_app(
             allow_headers=["Content-Type"],
         )
     app.add_middleware(Guard, web=lambda: rt.cfg.web)
+
+    @app.exception_handler(RequestValidationError)
+    def bad_input(request: Request, e: RequestValidationError) -> JSONResponse:
+        """One readable sentence, like every other error in docs/API.md."""
+        found = [
+            f"{'.'.join(str(part) for part in error['loc'][1:]) or 'body'}: {error['msg']}"
+            for error in e.errors()
+        ]
+        return JSONResponse({"detail": "; ".join(found)}, 422)
 
     @app.exception_handler(OSError)
     def could_not_save(request: Request, e: OSError) -> JSONResponse:
@@ -524,6 +543,7 @@ def create_app(
             def forget(st: dict[str, Any]) -> None:
                 st.pop("location_cache", None)
                 st.pop("nws_cache", None)
+                st.pop("aqi_cache", None)
 
             update_state(rt.state_path, forget)
         if body.onboarded is not None:

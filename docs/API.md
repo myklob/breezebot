@@ -58,7 +58,7 @@ The current decision and everything behind it. `401` if not signed in
   "version": "0.2.0",
   "now": "2026-07-14T21:15:00-06:00",
   "timezone": "America/Denver",
-  "indoor":  {"temperature_f": 76.0, "estimate_f": 71.8, "source": "ManualSource",
+  "indoor":  {"temperature_f": 76.0, "estimate_f": 75.2, "source": "ManualSource",
               "updated_at": "…"},
   "outdoor": {"ts": "…", "temp_f": 64.0, "dew_point_f": 48.2, "wind_mph": 6.0,
               "gust_mph": 11.0, "wind_dir_deg": 290.0, "rain_pct": 4.0,
@@ -69,7 +69,7 @@ The current decision and everything behind it. `401` if not signed in
     "action": "open",               // "open" | "close" | "wait_until"
     "cause": "cooling",             // see causes below
     "title": "Open the windows",
-    "reason": "Outdoor 64.0°F at 21:00, indoor 76.0°F (target 72°F). Close by 07:30.",
+    "reason": "Outdoor 64.0°F at 21:00, indoor about 75°F (target 72°F). Close by 07:30.",
     "body": "…reason plus any warnings, as sent in the notification…",
     "windows": [{"id": "bedroom", "name": "Bedroom"}],
     "open_at": "…", "close_at": "…",
@@ -78,7 +78,7 @@ The current decision and everything behind it. `401` if not signed in
   },
   "windows_state": {"last_action": "open", "since": "…", "opens_at": null,
                     "open_windows": ["bedroom"]},
-  "timeline": [{"ts": "…", "outdoor_f": 64.0, "indoor_f": 71.8, "windows_open": true}],
+  "timeline": [{"ts": "…", "outdoor_f": 64.0, "indoor_f": 75.2, "windows_open": true}],
   "forecast": [{"ts": "…", "temp_f": 64.0, "dew_point_f": 48.2, "wind_mph": 6.0,
                 "gust_mph": 11.0, "wind_dir_deg": 290.0, "rain_pct": 4.0, "aqi": 38.0}],
   "problems": [{"source": "air_quality", "message": "…"}],
@@ -181,6 +181,8 @@ rather than write over an edit someone is still making.
 - `{"preset": "cool_sleeper"}` applies that preset's target, comfort floor
   and outdoor minimum. Editing those by hand afterwards flips `preset` to
   `custom` (or to whichever preset the numbers now match).
+- `notifications.ntfy_topic` is up to 64 letters, digits, hyphens or
+  underscores, which is what ntfy takes.
 - `{"notifications": {"services": ["web_push"]}}` generates VAPID keys on
   the self-hosted backend if there aren't any yet.
 - Writable secrets: `gating.airnow_api_key`, `gating.purpleair_api_key`,
@@ -275,8 +277,13 @@ Over plain `http://` anywhere but on this computer it is refused with `403`
 | `POST /auth/magic-link/send` | `{"email": "…"}` | `{"ok": true}`, whether or not the address is known. `429` after 5 an hour from one network, or 15 in all, to the same address; `502` if the mail service fails |
 | `POST /auth/magic-link/verify` | `{"token": "…"}` | session |
 | `POST /auth/link` | `{"link_token": "…"}` (signed in) | attaches the pending sign-in method to this account |
-| `POST /auth/logout` | — | `{"ok": true}` |
+| `POST /auth/logout` | `{"endpoint": "…"}`, optional | `{"ok": true}`. `endpoint` is this browser's push subscription, which is forgotten along with the session |
 | `DELETE /api/account` | — | deletes the account and everything stored for it (see "What is stored" in `DEPLOY.md`) |
+
+These also answer `429`, counted per hour: 20 sign-in links and 60 sign-ins
+from one network, 30 address lookups and 10 test notifications by one person.
+`PUT /api/preferences` answers `409` if two saves keep colliding, and
+`POST /api/notifications/test` answers `422` while no channel is switched on.
 
 "session" means: sets the cookie and returns
 `{"ok": true, "user": {"id", "email", "name", "methods": […]}, "needs_onboarding": bool}`.
@@ -303,12 +310,17 @@ address bar and posts it to `/auth/magic-link/verify`.
 
 For local development only, a Worker started with `DEV_MAGIC_LINKS="true"`
 also returns the link in the send response (`{"ok": true, "dev_link":
-"…"}`) so no mail has to be sent. Never set it on a deployed Worker: it
-would let anyone sign in as any address.
+"…"}`) so no mail has to be sent. It only works for requests to
+`localhost`; on a deployed Worker it is ignored.
 
 ## Self-hosted only: endpoints from the first app
 
-Still served, unchanged, for old installs and scripts: `GET /api/state`,
+Still served for old installs and scripts: `GET /api/state`,
 `GET /api/forecast`, `GET /api/schedule`, `POST /api/schedule/{day}`,
 `POST /api/geocode` (looks up **and saves**), `GET /api/vapid-public`,
-`POST /api/subscribe`, `POST /api/unsubscribe`, `GET /healthz`.
+`POST /api/subscribe`, `POST /api/unsubscribe`, `GET /healthz`. They answer as
+they used to, with some additions: `/api/forecast` covers 24 hours, and
+`/api/state` lists `problems` and answers `409` until there is a location.
+
+`POST /api/quit` stops the desktop app. It needs a JSON content type, and
+answers `409` when BreezeBot runs as a service.

@@ -18,18 +18,29 @@ function loadWorker({ network = async () => new Response("fresh") } = {}) {
   const shown = [];
   const opened = [];
   const windows = [];
+  const asked = [];                 // {url, cache} of every request that left the worker
+  // A request made inside the worker, where addresses are relative to it.
+  class WorkerRequest {
+    constructor(path, init = {}) { this.url = new URL(path, SCOPE).href; this.cache = init.cache; }
+  }
   const cache = {
-    add: async (path) => { store.set(new URL(path, SCOPE).href, new Response("precached")); },
+    add: async (request) => {
+      asked.push({ url: request.url, cache: request.cache });
+      store.set(request.url, new Response("precached"));
+    },
     put: async (request, response) => { store.set(request.url ?? new URL(request, SCOPE).href, response); },
     match: async (request) => store.get(typeof request === "string" ? new URL(request, SCOPE).href : request.url),
   };
   const deleted = [];
   const scope = {
-    URL, Response, Promise, console,
-    fetch: (request) => network(request),
+    URL, Response, Promise, console, Request: WorkerRequest,
+    fetch: (request, init = {}) => {
+      asked.push({ url: request.url, cache: init.cache });
+      return network(request);
+    },
     caches: {
       open: async () => cache,
-      keys: async () => ["breezebot-shell-v1", "breezebot-shell-v3"],
+      keys: async () => ["breezebot-shell-v1", "breezebot-shell-v3", "breezebot-shell-v4"],
       delete: async (name) => { deleted.push(name); },
     },
     self: {
@@ -59,7 +70,7 @@ function loadWorker({ network = async () => new Response("fresh") } = {}) {
     await waited;
     return responded;
   }
-  return { fire, store, shown, opened, windows, deleted };
+  return { fire, store, shown, opened, windows, deleted, asked };
 }
 
 const get = (path, mode = "cors") => ({ method: "GET", url: new URL(path, SCOPE).href, mode });
@@ -93,7 +104,7 @@ test("everything the app needs offline is precached, and everything precached ex
 test("activation clears caches from earlier versions only", async () => {
   const worker = loadWorker();
   await worker.fire("activate");
-  assert.deepEqual(worker.deleted, ["breezebot-shell-v1"]);
+  assert.deepEqual(worker.deleted, ["breezebot-shell-v1", "breezebot-shell-v3"]);
 });
 
 test("live data is never served by the worker", async () => {
@@ -114,6 +125,25 @@ test("the app shell comes from the network, so updates arrive", async () => {
   assert.equal(await response.text(), "new version");
   // And the fresh copy replaces the cached one for next time offline.
   assert.equal(await worker.store.get(SCOPE + "js/main.js").clone().text(), "new version");
+});
+
+test("the browser's own cache is never trusted to answer for the server", async () => {
+  // Without this, browsers go on using an old script for days after an upgrade.
+  const worker = loadWorker();
+  await worker.fire("install");
+  assert.ok(worker.asked.length > 10);
+  assert.deepEqual([...new Set(worker.asked.map((request) => request.cache))], ["reload"]);
+  worker.asked.length = 0;
+  await worker.fire("fetch", { request: get("/js/main.js") });
+  await worker.fire("fetch", { request: get("/", "navigate") });
+  assert.deepEqual(worker.asked.map((request) => request.cache), ["no-cache", "no-cache"]);
+});
+
+test("a sign-in link's token isn't kept with the page", async () => {
+  const worker = loadWorker();
+  await worker.fire("fetch", { request: get("/?magic_token=secret", "navigate") });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([...worker.store.keys()], [SCOPE]);
 });
 
 test("offline, the shell falls back to the cache", async () => {

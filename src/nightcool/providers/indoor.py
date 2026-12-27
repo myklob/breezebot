@@ -120,7 +120,7 @@ class SensorFileSource(IndoorTempSource):
         hours = (self._wall_clock() - written) / 3600
         if self.max_age_hours and hours >= self.max_age_hours:
             raise SourceUnavailable(
-                f"{self.kind} {self.path} was last written {_ago(hours)}; is its reader still running?"
+                f"{self.kind} {self.path} was last written {_ago(hours)}, so its reader may have stopped"
             )
         if self.max_age_hours and hours >= QUIET_FILE_HOURS:
             self.concern = (

@@ -32,8 +32,15 @@ function detailOf(body, status) {
   return `Request failed (${status}).`;
 }
 
-async function request(method, path, body, { quiet401 = false } = {}) {
-  const init = { method, credentials: CREDENTIALS, headers: { Accept: "application/json" } };
+// Longer than the backend waits for the weather service. Without a limit, one
+// request that never ends would hold up every later save.
+const TIMEOUT_MS = 60_000;
+
+async function request(method, path, body, { quiet401 = false, keepalive = false } = {}) {
+  const init = {
+    method, keepalive, credentials: CREDENTIALS, headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout?.(TIMEOUT_MS),
+  };
   if (method !== "GET") {
     // State-changing requests always carry a JSON body; the hosted backend
     // relies on the content type as part of its cross-site request check.
@@ -41,13 +48,14 @@ async function request(method, path, body, { quiet401 = false } = {}) {
     init.body = JSON.stringify(body ?? {});
   }
   let response;
+  let text;
   try {
     response = await fetch(BASE + path, init);
+    text = await response.text();
   } catch {
     throw new ApiError(0, detailOf(null, 0), null);
   }
   let data = null;
-  const text = await response.text();
   if (text) {
     try { data = JSON.parse(text); } catch { data = null; }
   }
@@ -66,7 +74,8 @@ export const api = {
   session: () => get("/api/session"),
   status: () => get("/api/status"),
   preferences: () => get("/api/preferences"),
-  savePreferences: (patch) => request("PUT", "/api/preferences", patch),
+  // keepalive: a change made just before closing the tab still gets there.
+  savePreferences: (patch) => request("PUT", "/api/preferences", patch, { keepalive: true }),
   presets: () => get("/api/presets"),
   lookup: (address) => post("/api/location/lookup", { address }),
   setIndoor: (temperature_f) => post("/api/indoor-temp", { temperature_f }),
@@ -85,6 +94,6 @@ export const api = {
     magicSend: (email) => post("/auth/magic-link/send", { email }, { quiet401: true }),
     magicVerify: (token) => post("/auth/magic-link/verify", { token }, { quiet401: true }),
     link: (link_token) => post("/auth/link", { link_token }),
-    logout: () => post("/auth/logout", {}, { quiet401: true }),
+    logout: (endpoint) => post("/auth/logout", { endpoint }, { quiet401: true }),
   },
 };

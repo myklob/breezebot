@@ -386,9 +386,31 @@ class Runtime:
         key = (gating.max_aqi is None, gating.aqi_provider,
                gating.airnow_api_key, gating.purpleair_api_key)
         if self._aqi_key != key:
+            if not self._aqi_cache:
+                saved = self.state().get("aqi_cache")
+                if isinstance(saved, dict):
+                    self._aqi_cache.update(
+                        (place, entry) for place, entry in saved.items()
+                        if isinstance(entry, dict) and isinstance(entry.get("fetched_at"), int | float)
+                    )
             self._aqi = make_aqi_provider(gating, store=self._aqi_cache)
             self._aqi_key = key
         return self._aqi
+
+    def _remember_aqi(self) -> None:
+        """Keep the latest reading for the next run. `nightcool poll-once`
+        under cron starts from nothing each time, and would otherwise ask the
+        air-quality service twice as often as it needs to."""
+        if not self._aqi_cache:
+            return
+        place, entry = max(self._aqi_cache.items(), key=lambda item: item[1]["fetched_at"])
+        latest = {place: dict(entry)}
+
+        def remember(state: dict[str, Any]) -> None:
+            state["aqi_cache"] = latest
+
+        if self.state().get("aqi_cache") != latest:
+            self._save("aqi_cache", remember)
 
     def notifier(self) -> Notifier:
         """The configured notification channel(s), wired to this state file."""
@@ -478,6 +500,7 @@ class Runtime:
             except (AqiUnavailable, GeocodeError) as e:
                 # Unknown air quality passes the gate (see HourlyForecast).
                 problems.append(Problem("air_quality", str(e)))
+            self._remember_aqi()
         # The engine writes clock times into its messages straight from these
         # timestamps, so put them on the house's clock whatever the provider sent.
         tz = self.tzinfo()

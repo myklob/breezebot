@@ -553,6 +553,27 @@ describe("sessions", () => {
     expect((await api("POST", "/auth/logout")).status).toBe(200);
   });
 
+  it("logging out forgets this browser's push subscription, and nobody else's", async () => {
+    const { cookie, user } = await signIn("sam@example.com");
+    const other = await signIn("alex@example.com");
+    for (const [id, endpoint] of [[user.id, "laptop"], [user.id, "phone"], [other.user.id, "theirs"]]) {
+      await env.DB.prepare(
+        "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at) VALUES (?1, ?2, 'p', 'a', 1)",
+      ).bind(id, endpoint).run();
+    }
+    const left = async () =>
+      (await env.DB.prepare("SELECT endpoint FROM push_subscriptions ORDER BY id").all<{ endpoint: string }>()).results.map((row) => row.endpoint);
+
+    // Not signed in, or not theirs: nothing to forget.
+    expect((await api("POST", "/auth/logout", { body: { endpoint: "laptop" } })).status).toBe(200);
+    expect((await api("POST", "/auth/logout", { cookie: other.cookie, body: { endpoint: "laptop" } })).status).toBe(200);
+    expect(await left()).toEqual(["laptop", "phone", "theirs"]);
+
+    expect(await (await api("POST", "/auth/logout", { cookie, body: { endpoint: "laptop" } })).json()).toEqual({ ok: true });
+    expect(await left()).toEqual(["phone", "theirs"]);
+    expect((await api("GET", "/api/status", { cookie })).status).toBe(401);
+  });
+
   it("deletes the account and everything stored for it", async () => {
     const { cookie, user } = await signIn("sam@example.com");
     const keep = await signIn("alex@example.com");

@@ -2,12 +2,13 @@
 // address, comfort, the week, notifications, optional warnings. Each step
 // saves as it goes, so closing the tab halfway loses nothing.
 import { api } from "../api.js";
-import { h, mount, toast } from "../dom.js";
+import { announceScreen, h, mount, toast } from "../dom.js";
 import { fmtNum } from "../format.js";
 import { icon } from "../icons.js";
-import { go, isHosted, loadPresets, loadPrefs, onboardingProgress, state } from "../state.js";
+import { loadPrefs, save, saver } from "../prefs.js";
+import { go, isHosted, loadPresets, onboardingProgress, state } from "../state.js";
 import {
-  chosenChannels, notificationChannels, presetPicker, save, scheduleEditor, testButton, warningToggles,
+  chosenChannels, notificationChannels, presetPicker, scheduleEditor, testButton, warningToggles,
 } from "../widgets.js";
 import { brandBlock, welcomeArt } from "./signin.js";
 
@@ -161,23 +162,39 @@ export function addressForm({ submitLabel, onSaved }) {
   return form;
 }
 
-export async function renderOnboarding(root, { startAt = null } = {}) {
+export async function renderOnboarding(root, { isCurrent, signOut }) {
   const [prefs, presets] = await Promise.all([loadPrefs(true), loadPresets()]);
+  if (!isCurrent()) return;   // They've gone somewhere else meanwhile.
   const first = isHosted() ? 1 : 0;   // Hosted users just came from the sign-in screen.
-  let step = Math.min(5, Math.max(first, startAt ?? onboardingProgress.get() ?? first));
+  let step = Math.min(5, Math.max(first, onboardingProgress.get() ?? first));
   // Never resume past the address step without an address.
   if (step > 1 && !prefs.location) step = 1;
 
   const stage = h("main", { class: "stage" });
   mount(root, stage);
 
-  function show(next) {
+  // What a step still has to store before it can be left, in either direction.
+  // If that fails the person stays on the step, where they can see it.
+  let finishStep = null;
+
+  async function show(next) {
+    try { await finishStep?.(); } catch { return; }
     step = next;
     onboardingProgress.set(step);
     paint();
+    announceScreen(root, "Setup");
     window.scrollTo(0, 0);
   }
   const forward = () => show(step + 1);
+
+  /** For someone already set up who opened this again, perhaps by mistake. */
+  function leaveSetup() {
+    if (state.session.needs_onboarding) return null;
+    return h("button", {
+      type: "button", class: "link-btn small",
+      onClick: () => { onboardingProgress.clear(); go("#/"); },
+    }, "Leave setup");
+  }
 
   function topBar() {
     return h("div", { class: "top-bar" },
@@ -192,6 +209,7 @@ export async function renderOnboarding(root, { startAt = null } = {}) {
         Array.from({ length: NUMBERED }, (_, i) => h("div", {
           class: `progress-dot ${step > i + 1 ? "done" : step === i + 1 ? "active" : ""}`,
         }))),
+      leaveSetup(),
     );
   }
 
@@ -204,12 +222,20 @@ export async function renderOnboarding(root, { startAt = null } = {}) {
       h("div", { class: "bottom-action" },
         h("button", { type: "button", class: "btn btn-primary", onClick: forward }, "Get started"),
         h("p", { class: "footer-note" }, "This copy runs on your own computer. No account, nothing to sign in to."),
+        h("p", { class: "footer-note" }, leaveSetup()),
       ),
     ),
 
     1: () => h("div", { class: "step" },
       heading(1, "Where do you", "live?",
-        "We pull the local forecast for this address from the National Weather Service. It isn't shared with anyone else, and you can change it any time."),
+        "We look the address up with the US Census Bureau and get its forecast from the National Weather Service. You can change it any time."),
+      // A sign-in link belongs to whoever asked for it, and links get
+      // forwarded. Say whose account this is before asking where they live.
+      isHosted()
+        ? h("p", { class: "small muted", style: { marginBottom: "14px" } },
+            `You're signed in as ${state.session.user?.email || "someone"}. Not you? `,
+            h("button", { type: "button", class: "link-btn", onClick: signOut }, "Sign out"))
+        : null,
       addressForm({ submitLabel: "Continue", onSaved: forward }),
     ),
 
@@ -234,23 +260,21 @@ export async function renderOnboarding(root, { startAt = null } = {}) {
     },
 
     3: () => {
-      const pending = {};
+      const changes = saver({ ms: 600, onFailed: () => editor.show(changes.view().schedule) });
+      const editor = scheduleEditor(state.prefs.schedule, (patch) => changes.later({ schedule: patch }));
+      finishStep = () => changes.flush();
       const button = h("button", {
         type: "button", class: "btn btn-primary",
         onClick: async () => {
           button.disabled = true;
-          try {
-            if (Object.keys(pending).length) await save({ schedule: pending });
-            forward();
-          } catch { button.disabled = false; }
+          await forward();
+          button.disabled = false;
         },
       }, "Continue");
       return h("div", { class: "step" },
         heading(3, "Your typical", "week",
-          "Filled in from your preset. BreezeBot tells you to close up before you leave. Tap any day to change it."),
-        scheduleEditor(state.prefs.schedule, (patch) => {
-          for (const [day, change] of Object.entries(patch)) pending[day] = { ...pending[day], ...change };
-        }),
+          "Filled in from your preset. Close the windows on your way out. BreezeBot tells you if it warms up well before that. Tap any day to change it."),
+        editor.el,
         h("div", { class: "bottom-action" }, button),
       );
     },
@@ -283,7 +307,7 @@ export async function renderOnboarding(root, { startAt = null } = {}) {
             await save({ onboarded: true });
             onboardingProgress.clear();
             state.session = { ...state.session, needs_onboarding: false };
-            toast(`All set. Tonight's target is ${fmtNum(todayTarget())}°F.`);
+            toast("All set.");
             go("#/");
           } catch { button.disabled = false; }
         },
@@ -291,18 +315,14 @@ export async function renderOnboarding(root, { startAt = null } = {}) {
       return h("div", { class: "step" },
         heading(5, "Anything else to", "watch for?",
           "All optional, all off to start. Turn on whatever matters at your house."),
-        warningToggles(state.prefs),
+        warningToggles(),
         h("div", { class: "bottom-action" }, button),
       );
     },
   };
 
-  function todayTarget() {
-    const keys = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-    return state.prefs.schedule[keys[new Date().getDay()]]?.target_f;
-  }
-
   function paint() {
+    finishStep = null;
     mount(stage, step === 0 ? null : topBar(), steps[step]());
   }
   paint();

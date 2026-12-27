@@ -9,7 +9,8 @@
 # Config, state and history live in /var/lib/breezebot. `nightcool run`
 # writes a starter config on first start; change it from the web app or edit
 # /var/lib/breezebot/config.yaml. Edits are picked up without a restart,
-# except web.host and web.port, which are only read at startup.
+# except web.host, web.port and web.cors_origins, which are only read at
+# startup.
 
 [Unit]
 Description=BreezeBot: when to open the windows for free night cooling

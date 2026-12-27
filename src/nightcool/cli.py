@@ -126,8 +126,9 @@ def main(
 
 
 STARTER_TEMPLATE = """\
-# BreezeBot configuration. Everything here can also be changed from the
-# web app (`nightcool run`, then open http://127.0.0.1:8765).
+# BreezeBot configuration. Nearly all of this can also be changed from the
+# web app (`nightcool run`, then open http://127.0.0.1:8765). Only where the
+# indoor temperature comes from and the `web` section are set just here.
 {location_block}
 # Comfort preset this file started from: {preset_key} ({preset_name}).
 preset: {preset_key}

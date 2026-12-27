@@ -3,7 +3,8 @@
 # You don't need to copy this file. `nightcool run` writes a short
 # config.yaml on first start and the web app fills in the rest;
 # `nightcool init` does the same from the terminal. Use this as a reference
-# for what can go in that file. Edits are picked up without a restart.
+# for what can go in that file. Edits are picked up without a restart,
+# except web.host, web.port and web.cors_origins.
 
 location:
   address: "1600 Pennsylvania Ave NW, Washington DC"
