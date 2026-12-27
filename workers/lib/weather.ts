@@ -68,7 +68,7 @@ export interface WeatherHour {
   temperature_f: number;
   wind_speed_mph: number;
   wind_gust_mph: number;
-  wind_direction_deg: number;
+  wind_direction_deg: number | null;
   rain_chance_pct: number;
   dew_point_f: number | null;
 }
@@ -98,10 +98,11 @@ export function parseWindSpeedMph(text: unknown): number {
   return Number(numbers[numbers.length - 1]);
 }
 
-/** "NNW" → degrees. Unknown → 0. */
-export function parseWindDirectionDeg(text: unknown): number {
-  if (typeof text !== "string" || text === "") return 0.0;
-  return WIND_DIRECTIONS_DEG[text.trim().toUpperCase()] ?? 0.0;
+/** "NNW" → degrees. Null if there isn't one: NWS leaves it blank on calm
+ * hours, and 0 would mean north. */
+export function parseWindDirectionDeg(text: unknown): number | null {
+  if (typeof text !== "string") return null;
+  return WIND_DIRECTIONS_DEG[text.trim().toUpperCase()] ?? null;
 }
 
 /**

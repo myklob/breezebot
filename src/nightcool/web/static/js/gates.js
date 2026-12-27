@@ -225,8 +225,9 @@ export function reasoningChips(status, prefs) {
 
   if (warnings.bad_wind_sector_deg) {
     const bad = inSector(out.wind_dir_deg, warnings.bad_wind_sector_deg);
+    const from = compass(out.wind_dir_deg);
     chips.push({
-      label: `Wind from ${compass(out.wind_dir_deg) || "?"}`,
+      label: from ? `Wind from ${from}` : out.wind_mph ? "Variable wind" : "No wind",
       state: bad ? "bad" : "ok",
       detail: bad ? "That's the direction you asked to avoid." : "Not from the direction you asked to avoid.",
     });

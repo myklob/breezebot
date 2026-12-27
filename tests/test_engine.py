@@ -252,6 +252,14 @@ def test_tiled_bathroom_recommended_when_exposed_blocked_by_rain():
     assert rec.eligible_windows == ["bath"]
 
 
+def test_a_covered_window_is_never_held_to_a_stricter_rain_limit_than_an_exposed_one():
+    forecast = [make_hour(i, 62.0, rain=70.0) for i in range(12)]
+    windows = [make_window(id="exposed"), make_window(id="covered", exposure=Exposure.COVERED)]
+    warnings = WarningPrefs(warn_on_rain=True, max_rain_chance_pct=80.0)
+    rec = decide(BASE, _every_day(65.0), 71.0, forecast, windows=windows, warnings=warnings)
+    assert rec.eligible_windows == ["exposed", "covered"]
+
+
 def test_covered_window_shrugs_off_light_rain():
     forecast = [make_hour(i, 62.0, rain=40.0) for i in range(12)]
     windows = [
@@ -311,6 +319,17 @@ def test_bad_sector_wraps_around_north():
     forecast = [make_hour(i, 62.0, wind_dir=5.0) for i in range(12)]
     rec = _decide(71.0, forecast, [make_window()], bad_sector=(350.0, 10.0))
     assert rec.action != "open"
+
+
+@pytest.mark.parametrize("closed_for", [None, "wind"])
+def test_a_calm_night_has_no_wind_to_keep_out(closed_for):
+    # The app's own suggestion for a sector, which takes in north.
+    forecast = [make_hour(i, 62.0, wind_dir=None) for i in range(12)]
+    for windows in ([make_window()], [make_window(on_bad=True)]):
+        rec = decide(BASE, _every_day(65.0), 71.0, forecast, windows=windows, closed_for=closed_for,
+                     warnings=WarningPrefs(bad_wind_sector_deg=(270.0, 0.0)))
+        assert rec.action == "open"
+        assert rec.eligible_windows == [windows[0].id]
 
 
 def test_wind_outside_the_sector_blocks_nothing():

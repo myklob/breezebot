@@ -86,6 +86,8 @@ The current decision and everything behind it. `401` if not signed in
 }
 ```
 
+`wind_dir_deg` is `null` for a calm hour, which has no direction.
+
 `outdoor` is `null` and `forecast`/`timeline` are empty when the weather
 service can't be reached; `problems` says why and `decision` is a
 `wait_until` with cause `no_forecast`. One exception: if the windows are open

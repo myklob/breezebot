@@ -160,7 +160,7 @@ class WarningPrefs(BaseModel):
 
     warn_on_rain: bool = False
     """If true, exposed windows are excluded when rain chance exceeds
-    `max_rain_chance_pct` (covered windows tolerate up to 60%)."""
+    `max_rain_chance_pct` (covered windows tolerate 60%, or that if it is higher)."""
 
     max_rain_chance_pct: float = Field(default=20.0, ge=0, le=100)
 

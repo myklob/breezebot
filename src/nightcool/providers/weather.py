@@ -62,11 +62,12 @@ def parse_wind_speed_mph(s: str | None) -> float:
     return float(nums[-1])
 
 
-def parse_wind_direction_deg(s: str | None) -> float:
-    """Convert a cardinal-direction string like 'NNW' to degrees. Unknown → 0."""
+def parse_wind_direction_deg(s: str | None) -> float | None:
+    """Convert a cardinal-direction string like 'NNW' to degrees. None if there
+    isn't one: NWS leaves it blank on calm hours, and 0 would mean north."""
     if not s:
-        return 0.0
-    return WIND_DIRECTIONS_DEG.get(s.strip().upper(), 0.0)
+        return None
+    return WIND_DIRECTIONS_DEG.get(s.strip().upper())
 
 
 def format_coordinate(value: float) -> str:

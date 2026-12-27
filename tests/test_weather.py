@@ -150,8 +150,10 @@ def test_parse_wind_direction_known_and_unknown():
     assert parse_wind_direction_deg("ESE") == 112.5
     assert parse_wind_direction_deg("nw") == 315.0
     assert parse_wind_direction_deg(" SSW ") == 202.5
-    assert parse_wind_direction_deg("WAT") == 0.0  # unknown → 0
-    assert parse_wind_direction_deg(None) == 0.0
+    # Unknown must not look like north. NWS sends "" on calm hours.
+    assert parse_wind_direction_deg("") is None
+    assert parse_wind_direction_deg("WAT") is None
+    assert parse_wind_direction_deg(None) is None
 
 
 # ---- coordinates NWS will not redirect ----------------------------------------------
