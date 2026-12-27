@@ -181,6 +181,8 @@ rather than write over an edit someone is still making.
 - `{"preset": "cool_sleeper"}` applies that preset's target, comfort floor
   and outdoor minimum. Editing those by hand afterwards flips `preset` to
   `custom` (or to whichever preset the numbers now match).
+- `notifications.ntfy_topic` is up to 64 letters, digits, hyphens or
+  underscores, which is what ntfy takes.
 - `{"notifications": {"services": ["web_push"]}}` generates VAPID keys on
   the self-hosted backend if there aren't any yet.
 - Writable secrets: `gating.airnow_api_key`, `gating.purpleair_api_key`,

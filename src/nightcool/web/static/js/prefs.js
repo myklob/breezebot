@@ -28,6 +28,24 @@ export function loadPrefs(force = false) {
 }
 
 /**
+ * The settings as they are on the server now. If the page is on its way out
+ * there is no time to ask: the request would be dropped, and the change
+ * waiting for it lost. Then the copy this page has must do.
+ */
+function latestPrefs() {
+  return new Promise((resolve, reject) => {
+    const giveUp = () => { if (document.hidden) resolve(state.prefs); };
+    const settled = () => document.removeEventListener("visibilitychange", giveUp);
+    document.addEventListener("visibilitychange", giveUp);
+    giveUp();
+    api.preferences().then(resolve, (error) => {
+      // Some browsers drop the request just before they say the page is going.
+      if (error.status === 0) resolve(state.prefs); else reject(error);
+    }).finally(settled);
+  });
+}
+
+/**
  * Save a change, showing the server's explanation if it refuses. `change` is
  * a partial settings document, or a function that makes one from the settings
  * as they are on the server at that moment. The reply is the whole document.
@@ -37,14 +55,16 @@ export async function save(change) {
     return await inTurn(async () => {
       let patch = change;
       if (typeof change === "function") {
-        state.prefs = await api.preferences();
+        state.prefs = await latestPrefs();
         patch = change(state.prefs);
       }
       state.prefs = await api.savePreferences(patch);
       return state.prefs;
     });
   } catch (error) {
-    toast(error.detail || "Couldn't save that.", "error", 5000);
+    // Signed out: the sign-in screen that comes up says so.
+    if (error.status !== 401) toast(error.detail || "Couldn't save that.", "error", 5000);
+    error.reported = true;
     throw error;
   }
 }
@@ -95,8 +115,8 @@ if (typeof document !== "undefined") {
  */
 export function saver({ ms = 450, onSaved = () => {}, onFailed = () => {} } = {}) {
   let pending = null;
-  let sending = null;        // The latest save still on its way, if any.
-  const onTheirWay = [];
+  const onTheirWay = [];     // Patches sent and not yet answered, oldest first.
+  const sending = new Set(); // The saves that carry them.
 
   function send() {
     const patch = pending;
@@ -104,11 +124,11 @@ export function saver({ ms = 450, onSaved = () => {}, onFailed = () => {} } = {}
     onTheirWay.push(patch);
     const landed = () => { onTheirWay.splice(onTheirWay.indexOf(patch), 1); };
     const mine = save(patch).then(
-      () => { landed(); onSaved(); },
-      (error) => { landed(); onFailed(); throw error; },
+      () => { landed(); if (state.prefs) onSaved(); },
+      (error) => { landed(); if (state.prefs) onFailed(); throw error; },
     );
-    sending = mine;
-    const done = () => { if (sending === mine) sending = null; };
+    sending.add(mine);
+    const done = () => { sending.delete(mine); };
     mine.then(done, done);
   }
   const later = debounce(send, ms);
@@ -125,10 +145,11 @@ export function saver({ ms = 450, onSaved = () => {}, onFailed = () => {} } = {}
       later();
       return this.flush();
     },
-    /** Send what is waiting. Resolves once it is stored, rejects if it isn't. */
-    flush() {
+    /** Send what is waiting. Resolves once everything is stored, and rejects
+     *  if any of it isn't. */
+    async flush() {
       later.flush();
-      return sending ?? Promise.resolve();
+      await Promise.all([...sending]);
     },
     /** The settings as this screen should show them: stored, plus unsaved changes. */
     view: () => [...onTheirWay, pending ?? {}].reduce(mergePatch, state.prefs),

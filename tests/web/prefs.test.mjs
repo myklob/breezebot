@@ -8,6 +8,8 @@ import { beforeEach, test } from "node:test";
 let server;
 let requests = [];
 let failNext = 0;
+let failWith = { status: 503, detail: "Try again later." };
+let ask = null;   // If set, what loading the settings waits for.
 let inFlight = 0;
 let mostInFlight = 0;
 
@@ -19,30 +21,37 @@ class FakeNode {
 }
 globalThis.Node = FakeNode;
 globalThis.window = {};
-const pageListeners = {};
-globalThis.document = {
+const messages = [];
+globalThis.document = Object.assign(new EventTarget(), {
   hidden: false,
   body: new FakeNode(),
-  createElement: () => new FakeNode(),
-  addEventListener: (type, fn) => { pageListeners[type] = fn; },
-};
+  createElement: () => Object.assign(new FakeNode(), {
+    append: (child) => { if (typeof child === "string") messages.push(child); },
+  }),
+});
+function setHidden(hidden) {
+  document.hidden = hidden;
+  document.dispatchEvent(new Event("visibilitychange"));
+}
 globalThis.fetch = async (path, { method, body, keepalive }) => {
   inFlight += 1;
   mostInFlight = Math.max(mostInFlight, inFlight);
   await new Promise((resolve) => setTimeout(resolve, 5));
+  if (method === "GET" && ask) await ask;
   inFlight -= 1;
   const patch = body && JSON.parse(body);
   requests.push({ method, path, patch, keepalive });
   if (method === "PUT") {
     if (failNext > 0) {
       failNext -= 1;
-      return Response.json({ detail: "Try again later." }, { status: 503 });
+      return Response.json({ detail: failWith.detail }, { status: failWith.status });
     }
     server = mergePatch(server, patch);
   }
   return Response.json(server);
 };
 
+const { setUnauthorizedHandler } = await import("../../src/nightcool/web/static/js/api.js");
 const { flushSaves, loadPrefs, mergePatch, save, saver } = await import("../../src/nightcool/web/static/js/prefs.js");
 const { state } = await import("../../src/nightcool/web/static/js/state.js");
 
@@ -58,8 +67,11 @@ beforeEach(async () => {
     windows: [{ id: "kitchen", name: "Kitchen" }],
   };
   failNext = 0;
+  failWith = { status: 503, detail: "Try again later." };
+  ask = null;
   await loadPrefs(true);
   requests = [];
+  messages.length = 0;
   inFlight = 0;
   mostInFlight = 0;
 });
@@ -148,9 +160,8 @@ test("leaving a screen or the app sends what is waiting", async () => {
   assert.equal(server.comfort_floor.min_indoor_f, 66);
 
   changes.later({ comfort_floor: { min_indoor_f: 67 } });
-  document.hidden = true;
-  pageListeners.visibilitychange();
-  document.hidden = false;
+  setHidden(true);
+  setHidden(false);
   await loadPrefs(true);
   assert.equal(server.comfort_floor.min_indoor_f, 67);
   // So the browser finishes sending it even if the tab is closing.
@@ -158,4 +169,53 @@ test("leaving a screen or the app sends what is waiting", async () => {
   flushSaves();   // Nothing left: must not send an empty save.
   await loadPrefs(true);
   assert.equal(puts().length, 2);
+});
+
+test("closing the tab doesn't lose a change that is still asking for the latest settings", { timeout: 2_000 }, async () => {
+  const add = (prefs) => ({ notifications: { services: [...prefs.notifications.services, "web_push"] } });
+  let answer;
+  ask = new Promise((resolve) => { answer = resolve; });   // It won't come in time.
+
+  const first = save(add);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(puts().length, 0);
+  setHidden(true);
+  await first;
+  assert.deepEqual(server.notifications.services, ["ntfy", "web_push"]);
+
+  // Made while the page was already on its way out.
+  await save((prefs) => ({ windows: [...prefs.windows, { id: "bedroom", name: "Bedroom" }] }));
+  assert.equal(server.windows.length, 2);
+  setHidden(false);
+  answer();
+});
+
+test("Continue waits for every save, and stops if any of them failed", async () => {
+  const changes = saver({ ms: 2_000 });
+  failNext = 1;
+  changes.later({ schedule: { mon: { target_f: 60 } } });
+  flushSaves();                                             // On its way, and it will fail.
+  changes.later({ schedule: { tue: { target_f: 65 } } });   // This one won't.
+  await assert.rejects(changes.flush(), /Try again later/);
+  await loadPrefs(true);
+  assert.equal(server.schedule.tue.target_f, 65);
+  await changes.flush();   // Nothing on its way any more.
+});
+
+test("being signed out during a save is left to the sign-in screen", async () => {
+  const redrawn = [];
+  const changes = saver({ ms: 10, onSaved: () => redrawn.push("saved"), onFailed: () => redrawn.push(changes.view().schedule) });
+  setUnauthorizedHandler(() => { state.prefs = null; });   // As main.js does.
+
+  failNext = 1;
+  await assert.rejects(changes.now({ schedule: { mon: { target_f: 60 } } }), /Try again later/);
+  assert.deepEqual(messages, ["Try again later."]);
+  assert.equal(redrawn.length, 1);
+
+  failNext = 1;
+  failWith = { status: 401, detail: "Sign in to continue." };
+  await assert.rejects(changes.now({ schedule: { mon: { target_f: 61 } } }), /Sign in to continue/);
+  assert.deepEqual(messages, ["Try again later."]);   // No second message on top of that screen,
+  assert.equal(redrawn.length, 1);                    // and no redraw from settings that are gone.
+  setUnauthorizedHandler(() => {});
 });

@@ -112,7 +112,7 @@ export function scheduleEditor(schedule, onChange) {
 
     const time = h("input", {
       type: "time", class: "input input-small", value: day.leave_at || remembered[key],
-      "aria-label": `${long} leave time`,
+      "aria-label": `${long} leave time`, dataset: { key: `${key} leave` },
       onChange: (e) => {
         if (!e.target.value) return;
         change(key, { leave_at: e.target.value, home_all_day: false });
@@ -325,16 +325,20 @@ const hiddenChannel = (name) => name === "console";
 const CHANNEL_NAMES = { web_push: "browser", ntfy: "ntfy", pushover: "Pushover", email: "email" };
 export const channelName = (name) => CHANNEL_NAMES[name] || name;
 
-/** The channels someone has actually chosen (the console fallback isn't one). */
+const switchedOn = (prefs) => (prefs.notifications.services || []).filter((name) => !hiddenChannel(name));
+
+/** The channels that reach someone. The console fallback doesn't, and nor
+ *  does browser push once the last browser signed up for it is gone. */
 export function chosenChannels(prefs) {
-  return (prefs.notifications.services || []).filter((name) => !hiddenChannel(name));
+  const browsers = prefs.notifications.web_push?.subscriptions || 0;
+  return switchedOn(prefs).filter((name) => name !== "web_push" || browsers > 0);
 }
 
 /** The channel list with one more, or one fewer. Always worked out from
  *  settings that were just loaded: see `save` in prefs.js. */
 function servicesWith(prefs, name, on) {
   const n = prefs.notifications;
-  const chosen = new Set(chosenChannels(prefs));
+  const chosen = new Set(switchedOn(prefs));
   if (on) chosen.add(name); else chosen.delete(name);
   const list = [...chosen];
   // The self-hosted daemon always needs somewhere to write; with nothing
@@ -352,10 +356,10 @@ function setChannel(name, on, settings = {}) {
  * Stop push on this browser. If it was the last one signed up, the channel
  * goes off too: left on, the app would say "On: browser" and tell nobody.
  */
-export async function stopPushHere() {
+async function stopPushHere() {
   await disablePush();
   const fresh = await loadPrefs(true);
-  if (!fresh.notifications.web_push?.subscriptions && chosenChannels(fresh).includes("web_push")) {
+  if (!fresh.notifications.web_push?.subscriptions && switchedOn(fresh).includes("web_push")) {
     await setChannel("web_push", false);
   }
 }
@@ -395,7 +399,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
       desc,
       on: false,
       disabled: !support.supported,
-      onToggle: async (on) => {
+      onToggle: async (on, el) => {
         try {
           if (on) {
             await askToNotify();
@@ -411,13 +415,14 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
             await stopPushHere();
           }
           await loadPrefs(true);
-          changed();
         } catch (error) {
-          if (!(error instanceof Error && error.name === "ApiError")) {
-            toast(error.message || "Couldn't turn on notifications.", "error", 6000);
+          if (!error.reported && error.status !== 401) {
+            toast(error.message || "Couldn't change notifications on this device.", "error", 6000);
           }
-          throw error;
+          // Part of it may have worked, so ask the browser instead of assuming.
+          setToggle(el, Boolean(await currentSubscription()));
         }
+        if (state.prefs) changed();
       },
     });
     const control = row.querySelector(".toggle");
@@ -439,11 +444,20 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
     const topicInput = h("input", {
       class: "input", value: topic, spellcheck: "false", autocapitalize: "off", autocomplete: "off",
       "aria-label": "ntfy topic",
-      onChange: async (e) => {
-        const next = e.target.value.trim();
-        if (!next) { e.target.value = topic; return; }
+      onChange: async () => {
+        const next = topicInput.value.trim();
+        if (!next) { topicInput.value = topic; return; }
+        if (isOn("ntfy")) {
+          try {
+            await save({ notifications: { ntfy_topic: next } });
+          } catch {
+            // Alerts still go to the old topic, so that's the one to show.
+            if (topicInput.value.trim() === next) topicInput.value = topic;
+            return;
+          }
+        }
         topic = next;
-        if (isOn("ntfy")) { await save({ notifications: { ntfy_topic: topic } }).catch(() => {}); changed(); }
+        changed();
       },
     });
     return switchRow({
@@ -474,7 +488,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
           : "From your Pushover dashboard: your user key, and the token of an application you create for BreezeBot."),
       user.el, token.el,
       h("button", {
-        type: "button", class: "btn btn-small",
+        type: "button", class: "btn btn-small", dataset: { key: "save pushover" },
         onClick: async () => {
           const u = user.input.value.trim();
           const t = token.input.value.trim();
@@ -537,7 +551,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
       h("div", { class: "inline-fields", style: { marginBottom: "14px" } }, host.el, port.el),
       username.el, password.el,
       h("button", {
-        type: "button", class: "btn btn-small",
+        type: "button", class: "btn btn-small", dataset: { key: "save email" },
         onClick: async () => {
           const patch = {
             to_addr: to.input.value.trim(), from_addr: from.input.value.trim() || to.input.value.trim(),
@@ -571,7 +585,7 @@ export function notificationChannels({ compact = false, onChange = () => {} } = 
   const builders = { web_push: pushRow, ntfy: ntfyRow, pushover: pushoverRow, email: emailRow };
 
   function paint() {
-    mount(wrap, available().map((name) => (builders[name] ? builders[name]() : null)));
+    remount(wrap, available().map((name) => (builders[name] ? builders[name]() : null)));
   }
   paint();
   return wrap;

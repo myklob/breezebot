@@ -3,8 +3,8 @@
 import { api, setUnauthorizedHandler } from "./api.js";
 import { announceScreen, confirmDialog, h, mount, toast } from "./dom.js";
 import { flushSaves } from "./prefs.js";
-import { registerServiceWorker } from "./push.js";
-import { isHosted, onboardingProgress, state } from "./state.js";
+import { forgetSubscription, registerServiceWorker } from "./push.js";
+import { isHosted, onboardingProgress, pendingLink, state } from "./state.js";
 import { renderDashboard } from "./views/dashboard.js";
 import { renderHistory } from "./views/history.js";
 import { renderOnboarding } from "./views/onboarding.js";
@@ -41,6 +41,7 @@ function leave() {
 }
 
 function signedOut(notice = null) {
+  routeToken += 1;   // A screen still loading mustn't draw over this one.
   leave();
   state.session = { ...(state.session || {}), authenticated: false, user: null };
   state.prefs = null;
@@ -49,11 +50,29 @@ function signedOut(notice = null) {
   started = true;
 }
 
-/** Signing out or deleting the account: start again from the front door,
- *  not from whichever settings page the last person was on. */
-function leaveAccount() {
+/** Clear this browser of what belongs to the account someone has just left. */
+async function forgetAccount() {
+  onboardingProgress.clear();
+  pendingLink.clear();
+  await forgetSubscription();
+}
+
+/** Signed out, or deleted the account: start again from the front door, not
+ *  from whichever settings page the last person was on. */
+async function leaveAccount() {
+  await forgetAccount();
   history.replaceState(null, "", location.pathname + location.search);
-  boot();
+  await boot();
+}
+
+async function signOut() {
+  try {
+    await api.auth.logout();
+  } catch (error) {
+    toast(`You're still signed in. ${error.detail || "Please try again."}`, "error", 6000);
+    return;
+  }
+  await leaveAccount();
 }
 
 async function route() {
@@ -68,12 +87,18 @@ async function route() {
   // Screens that load something before they draw check this first, so that on
   // a slow connection a late one can't cover the screen opened after it.
   const isCurrent = () => token === routeToken;
+  // They wait for a save that is still on its way, too. Don't leave the old
+  // screen up as if nothing had been pressed.
+  const before = root.firstElementChild;
+  const slow = setTimeout(() => {
+    if (isCurrent() && root.firstElementChild === before) loading();
+  }, 300);
   let result;
   try {
     if (welcome) {
       result = await renderOnboarding(root, { isCurrent, signOut });
     } else if (parts[0] === "settings") {
-      result = await renderSettings(root, parts[1], { isCurrent, onSignedOut: leaveAccount });
+      result = await renderSettings(root, parts[1], { isCurrent, signOut, onSignedOut: leaveAccount });
     } else if (parts[0] === "history") {
       result = await renderHistory(root);
     } else {
@@ -82,8 +107,10 @@ async function route() {
   } catch (error) {
     if (error.status === 401) return;   // The sign-in screen is already on its way.
     console.error(error);
-    if (token === routeToken) fatal(error.detail || "Something went wrong loading this page.");
+    if (isCurrent()) fatal(error.detail || "Something went wrong loading this page.");
     return;
+  } finally {
+    clearTimeout(slow);
   }
   // If the person navigated again while this screen was loading, it has
   // already been replaced; just tidy up after it.
@@ -95,18 +122,6 @@ async function route() {
   announceScreen(root, welcome ? "Setup" : TITLES[parts[0]], { focus: started });
   started = true;
   window.scrollTo(0, 0);
-}
-
-/** Sign out of an account that turned out to be someone else's. */
-async function signOut() {
-  try {
-    await api.auth.logout();
-  } catch (error) {
-    toast(`You're still signed in. ${error.detail || "Please try again."}`, "error", 6000);
-    return;
-  }
-  onboardingProgress.clear();
-  leaveAccount();
 }
 
 /** An emailed link opens the app at ?magic_token=…. Take the token out of
@@ -140,13 +155,14 @@ async function useMagicToken() {
   }
   try {
     await api.auth.magicVerify(token);
-    state.session = await api.session();
   } catch (error) {
     return { kind: "error", text: error.detail || "That sign-in link didn't work. Ask for a new one." };
   }
+  state.session = await api.session();
   if (state.session.authenticated) {
-    if (current) onboardingProgress.clear();   // That was how far the other account had got.
-    toast(`Signed in as ${state.session.user?.email}.`, "info", 5000);
+    const { email } = state.session.user;
+    if (current && email !== current) await forgetAccount();
+    toast(`Signed in as ${email}.`, "info", 5000);
   }
   return null;
 }
@@ -155,13 +171,14 @@ async function boot() {
   leave();
   loading();
   takeMagicToken();
+  let linkNotice = null;
   try {
     state.session = await api.session();
+    if (magicToken && isHosted()) linkNotice = await useMagicToken();
   } catch (error) {
     fatal(error.detail || "Can't reach BreezeBot.");
     return;
   }
-  const linkNotice = magicToken && isHosted() ? await useMagicToken() : null;
   state.prefs = null;
   if (isHosted() && !state.session.authenticated) {
     signedOut(linkNotice);

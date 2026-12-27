@@ -30,6 +30,7 @@ websites from using it through the visitor's browser.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -88,6 +89,9 @@ from .guard import Guard
 
 logger = logging.getLogger("nightcool.web")
 STATIC_DIR = Path(__file__).parent / "static"
+
+# What ntfy accepts as a topic. A name with a space in it can't be subscribed to.
+NTFY_TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 # Hours of AC runtime one night of open windows is assumed to replace.
 AC_HOURS_AVOIDED_PER_NIGHT = 6.0
@@ -321,6 +325,11 @@ def _apply_notifications(cfg: AppConfig, patch: dict[str, Any]) -> None:
         for k in ("services", "ntfy_topic", "ntfy_server", "pushover_user_key", "pushover_app_token")
         if k in patch
     }
+    topic = simple.get("ntfy_topic")
+    if topic and not (isinstance(topic, str) and NTFY_TOPIC_RE.fullmatch(topic)):
+        raise ValueError(
+            "notifications.ntfy_topic: use up to 64 letters, digits, hyphens or underscores"
+        )
     merged = {**current, **simple}
     if isinstance(patch.get("email"), dict):
         email_patch = {

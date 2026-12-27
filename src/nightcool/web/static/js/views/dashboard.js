@@ -67,7 +67,13 @@ function indoorDialog(current, onSaved) {
       }, "Save"),
     ),
   );
-  dialog.addEventListener("close", () => dialog.remove());
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    // The browser puts focus back on the tile, unless a refresh replaced it.
+    if (document.activeElement === document.body) {
+      document.querySelector('[data-key="Indoor"]')?.focus({ preventScroll: true });
+    }
+  });
   document.body.append(dialog);
   dialog.showModal();
 }

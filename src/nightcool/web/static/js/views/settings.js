@@ -4,10 +4,9 @@ import { confirmDialog, h, mount, remount, stepper, toast, toggle } from "../dom
 import { ago, fmtNum } from "../format.js";
 import { icon } from "../icons.js";
 import { debounce, loadPrefs, save, saver } from "../prefs.js";
-import { currentSubscription } from "../push.js";
-import { go, isHosted, loadPresets, onboardingProgress, pendingLink, state } from "../state.js";
+import { go, isHosted, loadPresets, onboardingProgress, state } from "../state.js";
 import {
-  channelName, chosenChannels, notificationChannels, presetPicker, scheduleEditor, stopPushHere, testButton,
+  channelName, chosenChannels, notificationChannels, presetPicker, scheduleEditor, testButton,
   warningToggles,
 } from "../widgets.js";
 import { addressForm } from "./onboarding.js";
@@ -102,9 +101,9 @@ function indoorCard() {
       await loadPrefs(true);
       toast("Indoor temperature updated.");
     } catch (error) {
-      toast(error.detail || "Couldn't save that.", "error");
+      if (error.status !== 401) toast(error.detail || "Couldn't save that.", "error");
     }
-    if (value === sent) paint();   // Unless it has been changed again since.
+    if (value === sent && state.prefs) paint();   // Unless it has been changed again since.
   }, 700);
   function paint() {
     const now = state.prefs.indoor;
@@ -154,8 +153,10 @@ function comfortPage(root) {
         await changes.flush().catch(() => {});
         await save({ preset: key });
         if (key !== "custom") toast(`Switched to ${presets.find((p) => p.key === key).name}. Your week now uses its numbers.`);
-        paintNumbers();
-      } catch { paintPicker(); }
+      } catch { /* already reported */ }
+      if (!state.prefs) return;   // Signed out meanwhile.
+      paintPicker();
+      paintNumbers();
     }));
   }
 
@@ -237,12 +238,9 @@ function warningsPage(root) {
 const EXPOSURES = [["exposed", "Open to rain"], ["covered", "Sheltered"], ["tiled", "Rain is fine"]];
 const SECURITIES = [["secure", "Nothing loose"], ["unsecure", "Loose things nearby"]];
 
-function slug(name, taken) {
-  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "window";
-  let id = base;
-  for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
-  return id;
-}
+/** A new window's id, for good: renaming it doesn't change it. The random end
+ *  keeps apart two called "Window 2" that were added on two devices. */
+const newWindowId = (n) => `window-${n}-${Math.random().toString(36).slice(2, 6)}`;
 
 function segmented(options, value, label, onChange) {
   const buttons = options.map(([key, text]) => h("button", {
@@ -267,10 +265,18 @@ function windowsPage(root) {
   const later = debounce(async () => {
     const batch = edits;
     edits = [];
-    try {
-      await save((prefs) => ({ windows: batch.reduce((all, edit) => edit(all), prefs.windows) }));
-    } catch { /* already reported */ }
-    if (edits.length || JSON.stringify(windows) === JSON.stringify(state.prefs.windows)) return;
+    if (batch.length) {
+      try {
+        await save((prefs) => ({ windows: batch.reduce((all, edit) => edit(all), prefs.windows) }));
+      } catch { /* already reported */ }
+    }
+    if (!state.prefs || edits.length) return;
+    if (JSON.stringify(windows) === JSON.stringify(state.prefs.windows)) return;
+    if (list.contains(document.activeElement) && document.activeElement.matches("input")) {
+      // Redrawing now would wipe a name someone is in the middle of typing.
+      list.addEventListener("focusout", later, { once: true });
+      return;
+    }
     windows = state.prefs.windows;
     paint();
   }, 600);
@@ -295,7 +301,11 @@ function windowsPage(root) {
         }),
         h("button", {
           type: "button", class: "icon-btn", "aria-label": `Remove ${win.name}`, disabled: windows.length === 1,
-          onClick: () => { change((all) => all.filter((w) => w.id !== win.id)); paint(); },
+          onClick: () => {
+            change((all) => all.filter((w) => w.id !== win.id));
+            paint();
+            add.focus({ preventScroll: true });   // The button that had the focus is gone.
+          },
         }, icon("trash", 16)),
       ),
       h("div", null,
@@ -318,21 +328,23 @@ function windowsPage(root) {
     remount(list, windows.map(card));
   }
   paint();
+  const add = h("button", {
+    type: "button", class: "btn btn-ghost", style: { marginTop: "12px" },
+    onClick: () => {
+      const n = windows.length + 1;
+      const added = {
+        id: newWindowId(n), name: `Window ${n}`,
+        exposure: "exposed", security: "secure", on_bad_wind_sector: false,
+      };
+      change((all) => [...all, added]);
+      paint();
+    },
+  }, "Add a window");
 
   page(root, "Windows", "#/settings",
     h("p", { class: "subtitle" }, "One entry is enough. Add more if some windows can stay open in rain or wind when others can't; BreezeBot will name the ones to open."),
     list,
-    h("button", {
-      type: "button", class: "btn btn-ghost", style: { marginTop: "12px" },
-      onClick: () => {
-        const name = `Window ${windows.length + 1}`;
-        change((all) => [...all, {
-          id: slug(name, new Set(all.map((w) => w.id))), name,
-          exposure: "exposed", security: "secure", on_bad_wind_sector: false,
-        }]);
-        paint();
-      },
-    }, "Add a window"),
+    add,
   );
 }
 
@@ -360,7 +372,7 @@ async function quit(root) {
   heading.focus();
 }
 
-function accountPage(root, { onSignedOut }) {
+function accountPage(root, { signOut, onSignedOut }) {
   const session = state.session;
   const rerun = h("button", {
     type: "button", class: "btn btn-ghost",
@@ -399,17 +411,8 @@ function accountPage(root, { onSignedOut }) {
         onClick: async (event) => {
           const button = event.currentTarget;
           button.disabled = true;
-          // Whoever uses this browser next shouldn't get this household's alerts.
-          if (await currentSubscription()) await stopPushHere().catch(() => {});
-          try {
-            await api.auth.logout();
-          } catch (error) {
-            toast(`You're still signed in. ${error.detail || "Please try again."}`, "error", 6000);
-            button.disabled = false;
-            return;
-          }
-          pendingLink.clear();
-          onSignedOut();
+          await signOut();
+          button.disabled = false;
         },
       }, "Sign out"),
       h("button", {
@@ -423,14 +426,12 @@ function accountPage(root, { onSignedOut }) {
           if (!sure) return;
           try {
             await api.deleteAccount();
-            // The server has forgotten this browser; the browser should forget too.
-            await (await currentSubscription())?.unsubscribe().catch(() => {});
-            pendingLink.clear();
-            toast("Your account and everything in it has been deleted.", "info", 6000);
-            onSignedOut();
           } catch (error) {
             toast(error.detail || "Couldn't delete the account. Please try again.", "error", 6000);
+            return;
           }
+          toast("Your account and everything in it has been deleted.", "info", 6000);
+          onSignedOut();
         },
       }, "Delete account"),
     ),
