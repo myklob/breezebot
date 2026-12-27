@@ -112,8 +112,8 @@ every setting.
 ### Weekly schedule
 
 Each day has a target temperature and either a time you usually leave or
-"home all day". BreezeBot makes sure you're told to close up before you
-leave.
+"home all day". If the house warms up well before you leave, BreezeBot tells
+you to close up. Otherwise, close the windows on your way out.
 
 ```yaml
 schedule:

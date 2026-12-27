@@ -141,7 +141,7 @@ test("after a failed save the screen goes back to what is stored", async () => {
 });
 
 test("leaving a screen or the app sends what is waiting", async () => {
-  const changes = saver({ ms: 60_000 });
+  const changes = saver({ ms: 2_000 });
   changes.later({ comfort_floor: { min_indoor_f: 66 } });
   flushSaves();
   await loadPrefs(true);   // Waits for a save that is on its way, and starts none.

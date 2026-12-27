@@ -16,7 +16,7 @@ The plan below is kept as it was written. This is what has happened to it.
 | 3 Serverless backend | Built and tested locally. **Not deployed.** Households are listed from D1, not KV. |
 | 4 Authentication | Built and tested locally. Google and Apple need real client ids before they can be tried for real. Sessions are written by hand because Lucia has been retired. |
 | 5 Production frontend | Built. **Not deployed.** |
-| 6 Installers | Linux packages and `install.sh` built and run. **The Windows and macOS builds and the release workflow have never been run.** |
+| 6 Installers | Done. The release workflow builds the Linux, Windows and macOS packages and starts each one to check it. **Publishing them on a version tag has never been run**, and the packages are not signed. |
 
 Still open: deploying ([DEPLOY.md](DEPLOY.md)), the week-long comparison with a
 self-hosted copy, address autocomplete, and code signing for Windows and macOS.
