@@ -74,9 +74,10 @@ separate, and `nightcool poll-once` suits cron.
 
 ### On a Raspberry Pi or home server
 
-Install the same way, then run it as a service with the unit file in
-[`deploy/systemd/`](deploy/systemd/). To reach the app from your phone, set
-`web.host: 0.0.0.0` in `config.yaml`. There is no login on a self-hosted
+`./install.sh --service` installs it for your user and keeps it running.
+[docs/INSTALL.md](docs/INSTALL.md) also has the steps for a system-wide
+service. To reach the app from your phone, set `web.host: 0.0.0.0` in
+`config.yaml`. There is no login on a self-hosted
 copy, so only do that on a network you trust.
 
 ## The app
@@ -93,10 +94,11 @@ It installs to a phone's home screen like an app.
 
 ## Settings
 
-Everything below can be changed in the app or in `config.yaml`. The app
-writes its changes back to the file, and edits to the file are picked up
-without a restart. [`config.example.yaml`](config.example.yaml) shows
-every setting.
+Everything below can be changed in the app or in `config.yaml`, except where
+the indoor temperature comes from, which is only in the file. The app writes
+its changes back to the file, and edits to the file are picked up without a
+restart (apart from `web.host`, `web.port` and `web.cors_origins`).
+[`config.example.yaml`](config.example.yaml) shows every setting.
 
 ### Comfort presets
 
@@ -220,7 +222,8 @@ notifications:
 - `ntfy`: the free [ntfy](https://ntfy.sh) app. No account.
 - `pushover`: needs a user key and an app token.
 - `email`: through a mail server you have an account on.
-- `console`: prints to the log. The default until you pick something.
+- `console`: prints to the terminal, or to the journal when it runs as a
+  service. The default until you pick something.
 
 Suggestions to open are held during quiet hours (22:30 to 06:00 unless you
 change `prefs.quiet_hours_*`). Messages to close always come through.
@@ -228,9 +231,13 @@ change `prefs.quiet_hours_*`). Messages to close always come through.
 ## Savings
 
 Every reading is logged to a small local database. After about a day the
-dashboard shows a thermal model fitted to your house and a rough estimate
-of the air conditioning the open windows replaced. It's noisy for the
-first couple of weeks.
+dashboard shows a rough estimate of the air conditioning the open windows
+replaced. It counts each time you were told to open as 6 hours of a 3.5 kW
+air conditioner at $0.17 per kWh, whatever the house.
+
+BreezeBot also fits a small thermal model to the log (`GET /api/savings`
+returns it). It has no way to know when your air conditioner is running, and
+without that the fit comes out as zeros, so the estimate doesn't use it.
 
 ## What it doesn't do
 

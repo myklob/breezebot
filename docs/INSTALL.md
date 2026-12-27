@@ -4,7 +4,11 @@ This page covers running BreezeBot yourself: the desktop apps, the Linux
 packages, the terminal installer and the Python package. None of them needs
 an account. (The hosted version is a different thing; see the README.)
 
-Downloads are on the [releases page](https://github.com/myklob/breezebot/releases).
+Downloads will be on the
+[releases page](https://github.com/myklob/breezebot/releases). **No release
+has been published yet.** Until then, use
+[install.sh](#linux-and-macos-installsh), or
+[build the package yourself](#building-the-packages).
 
 | You have | Download | Section |
 |---|---|---|
@@ -247,7 +251,7 @@ Options and environment variables:
 | `--service` | Linux only: also install and start the user service. |
 | `--uninstall` | Remove what the installer put in place. |
 | `BREEZEBOT_SOURCE` | What to install: a checkout, a wheel, anything `pip` accepts. Default: this repository on GitHub. |
-| `BREEZEBOT_REF` | Branch or tag to install from GitHub, for example `v0.2.0`. Default: `main`. |
+| `BREEZEBOT_REF` | Branch, tag or commit to install from GitHub. Default: `main`. |
 | `BREEZEBOT_PYTHON` | The Python to build the virtualenv with. Default: the first Python 3.11+ found. |
 | `BREEZEBOT_PREFIX`, `BREEZEBOT_BIN_DIR` | Other places for the virtualenv and the command links. |
 
@@ -256,7 +260,8 @@ Options and environment variables:
 - **Uninstall:** `./install.sh --uninstall` (or pipe it:
   `curl -fsSL <the URL above> | bash -s -- --uninstall`). This removes the
   service, the two links and the virtualenv. Your settings and history are
-  left alone and the installer prints where they are.
+  left alone. The installer prints where the service keeps them; the ones
+  from running it by hand are in the folder you started it from.
 
 ## pip
 
@@ -313,7 +318,7 @@ In it:
 
 | File | What |
 |---|---|
-| `config.yaml` | Your settings, including your address and any notification keys. The web app writes its changes here; edits you make by hand are picked up without a restart, except `web.host` and `web.port`. |
+| `config.yaml` | Your settings, including your address and any notification keys. The web app writes its changes here; edits you make by hand are picked up without a restart, except `web.host`, `web.port` and `web.cors_origins`. |
 | `state.json` | What BreezeBot last told you, the indoor temperature you last entered, and the browsers that asked for notifications. |
 | `data_log.sqlite` | The history behind the History page and the savings estimate. |
 | `breezebot.log` | The desktop app's log (the services log to the journal instead). Look here first if the app does not start. |
@@ -401,8 +406,8 @@ before opening them.
 Pushing a tag builds everything. `.github/workflows/release.yml` runs when a
 tag `v<version>` is pushed, refuses to continue unless the tag matches
 `__version__` in `src/nightcool/__init__.py`, builds each download on its own
-system, starts every one of them and checks that it serves the whole web app
-(`packaging/smoke_test.py`), and only then creates the GitHub release with
+system, starts every app and the wheel, checks that each serves the whole web
+app (`packaging/smoke_test.py`), and only then creates the GitHub release with
 the files and `SHA256SUMS` attached. A version such as `0.3.0rc1` becomes a
 pre-release.
 
@@ -415,8 +420,8 @@ Building by hand, from the repository root:
 |---|---|---|---|
 | Wheel and source archive | anything | `pip install build`<br>`python -m build` | `dist/nightcool-<version>-py3-none-any.whl`, `dist/nightcool-<version>.tar.gz` |
 | Windows folder | Windows | `pip install . -r packaging/requirements-build.txt`<br>`pyinstaller --noconfirm packaging/nightcool.spec` | `dist/BreezeBot/` (zip it) |
-| AppImage | Linux | the two commands above, then<br>`packaging/linux/build-appimage.sh` | `dist/BreezeBot-<version>-<arch>.AppImage` |
-| .deb | Debian or Ubuntu | the two commands above, then<br>`packaging/linux/build-deb.sh` | `dist/breezebot_<version>_<arch>.deb` |
+| AppImage | Linux | `pip install . -r packaging/requirements-build.txt`<br>`packaging/linux/build-appimage.sh` | `dist/BreezeBot-<version>-<arch>.AppImage` |
+| .deb | Debian or Ubuntu | `pip install . -r packaging/requirements-build.txt`<br>`packaging/linux/build-deb.sh` | `dist/breezebot_<version>_<arch>.deb` |
 | macOS app | macOS | `pip install -r packaging/macos/requirements-build.txt`<br>`packaging/macos/build-app.sh` | `dist/BreezeBot-<version>-macos-<arch>.dmg` |
 
 Then `python packaging/smoke_test.py <the program>` starts what you built
@@ -428,9 +433,9 @@ Things worth knowing:
 - `packaging/nightcool.spec` is one PyInstaller spec for all three systems.
   It produces a folder with two programs sharing one copy of Python: the
   desktop app (`BreezeBot.exe`; `breezebot-desktop` on Linux) and the command
-  line (`nightcool`). The Linux scripts package that folder; if it is not
-  there they build it first. `packaging/linux/common.sh` lists the
-  environment variables they honour.
+  line (`nightcool`). The Linux scripts build that folder and package it. To
+  package one you already have, set `BREEZEBOT_BUNDLE` to it.
+  `packaging/linux/common.sh` lists the other environment variables.
 - A Linux package runs on systems whose glibc is at least as new as the
   build machine's. The release builds on Ubuntu 22.04 for that reason; build
   on the oldest system you want to support.

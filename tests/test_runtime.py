@@ -432,6 +432,45 @@ def test_built_air_quality_source_is_used_for_the_snapshot(state_path, clock, fa
     assert len(fake_http.requests) == 1     # The second look came from the cache.
 
 
+@pytest.mark.parametrize("status, body, aqi", [(200, {"current": {"us_aqi": 42}}, 42), (500, {}, None)])
+def test_air_quality_is_not_asked_for_again_by_a_new_process(state_path, clock, fake_http, status, body, aqi):
+    """`nightcool poll-once` under cron is a new process every time."""
+    fake_http.handler = lambda request: httpx.Response(status, json=body)
+
+    def poll_once(latitude: float = 39.74) -> float | None:
+        rt = Runtime(
+            make_config(
+                gating=GatingConfig(max_aqi=100, aqi_provider="open_meteo"),
+                location=Location(latitude=latitude, longitude=-104.99),
+            ),
+            state_path, provider=ScriptedWeather(steady_hours(clock.now, 62.0)), clock=clock,
+        )
+        reading = rt.snapshot().aqi
+        return reading.aqi if reading else None
+
+    assert [poll_once(), poll_once(), poll_once()] == [aqi] * 3
+    assert len(fake_http.requests) == 1
+
+    # Somewhere else is a different question, and only the latest place is kept.
+    assert poll_once(47.61) == aqi
+    assert len(fake_http.requests) == 2
+    assert list(read_state(state_path)["aqi_cache"]) == ["47.61,-104.99"]
+
+
+@pytest.mark.parametrize("junk", ["junk", {"39.74,-104.99": "junk"}, {"39.74,-104.99": {"fetched_at": "noon"}}])
+def test_a_damaged_air_quality_cache_is_ignored(state_path, clock, fake_http, junk):
+    write_state(state_path, {"aqi_cache": junk})
+    fake_http.handler = lambda request: httpx.Response(200, json={"current": {"us_aqi": 42}})
+    rt = Runtime(
+        make_config(gating=GatingConfig(max_aqi=100, aqi_provider="open_meteo")),
+        state_path, provider=ScriptedWeather(steady_hours(clock.now, 62.0)), clock=clock,
+    )
+
+    reading = rt.snapshot().aqi
+
+    assert reading is not None and reading.aqi == 42
+
+
 def test_broken_config_edit_is_reported_while_the_last_good_one_stays_in_use(
     make_runtime, config_path
 ):

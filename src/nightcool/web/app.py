@@ -21,7 +21,7 @@ either:
 
 The endpoints the first version of the app used (/api/state, /api/forecast,
 /api/schedule, /api/geocode, /api/vapid-public, /api/subscribe,
-/api/unsubscribe) are still here and behave as before.
+/api/unsubscribe) are still here for old installs and scripts.
 
 There are no accounts: whoever can reach the port can use the app. It
 binds to loopback unless `web.host` says otherwise. `guard.py` keeps other
@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -400,6 +401,15 @@ def create_app(
         )
     app.add_middleware(Guard, web=lambda: rt.cfg.web)
 
+    @app.exception_handler(RequestValidationError)
+    def bad_input(request: Request, e: RequestValidationError) -> JSONResponse:
+        """One readable sentence, like every other error in docs/API.md."""
+        found = [
+            f"{'.'.join(str(part) for part in error['loc'][1:]) or 'body'}: {error['msg']}"
+            for error in e.errors()
+        ]
+        return JSONResponse({"detail": "; ".join(found)}, 422)
+
     @app.exception_handler(OSError)
     def could_not_save(request: Request, e: OSError) -> JSONResponse:
         """A full disk, or files that belong to somebody else."""
@@ -524,6 +534,7 @@ def create_app(
             def forget(st: dict[str, Any]) -> None:
                 st.pop("location_cache", None)
                 st.pop("nws_cache", None)
+                st.pop("aqi_cache", None)
 
             update_state(rt.state_path, forget)
         if body.onboarded is not None:

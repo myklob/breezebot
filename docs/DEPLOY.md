@@ -10,7 +10,7 @@ The hosted version is two Cloudflare Workers sharing one database:
 - **breezebot-cron** runs every 15 minutes, checks each household's forecast
   and sends the notifications.
 
-You need a Cloudflare account, Node 22 or newer, and a checkout of this
+You need a Cloudflare account, Node 22.19 or newer, and a checkout of this
 repository. Each sign-in method and notification channel needs its own setup,
 and all of them are optional except that **you need at least one way to sign
 in**: Google, Apple or email. The app only shows the ones you have set up.
@@ -177,7 +177,7 @@ These are the limits that matter on Cloudflare's free plan, as of December
 |---|---|---|
 | Outbound requests per run | 50 | 1 to 3 per household, plus notifications. A run stops early at `CRON_MAX_SUBREQUESTS`. |
 | CPU time per run | 10 ms | Mostly reading new forecasts. Waiting for replies doesn't count. |
-| Cache writes per day | 1,000 | About 96 per neighbourhood, so roughly ten neighbourhoods. Past that it still works but fetches more. |
+| Cache writes per day | 1,000 | 96 per neighbourhood for forecasts, up to 168 with air quality and gusts switched on. So six to ten neighbourhoods. Past that it still works but fetches more. |
 
 **CPU time is the one to watch**, because it can't be known without a real
 deployment. If the cron Worker's metrics show runs that exceeded the CPU
@@ -233,9 +233,10 @@ settings, home location, 400 days of advice history, and push subscriptions.
 Session cookies and sign-in links are stored only as hashes. **Delete
 account** in the app removes all of it at once.
 
-Two things are kept separately, with no link to a person, and clear by
-themselves:
+Three things are kept separately and clear by themselves:
 
+- The email address each sign-in link was sent to, for about two days, even
+  if nobody uses the link.
 - Rate-limit counters, under a hash of the email or network address, for
   about an hour.
 - Weather lookups. Which forecast area a home is in is cached under its

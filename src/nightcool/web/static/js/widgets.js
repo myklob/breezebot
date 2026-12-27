@@ -592,7 +592,7 @@ export function testButton() {
             ? `Sent by ${names.map(channelName).join(" and ")}. This didn't work: ${failed.join("; ")}`
             : `The test didn't reach you: ${failed.join("; ")}`, "error", 9000);
         } else {
-          toast(names.length ? "Test sent. It should arrive in a few seconds." : "Test written to the BreezeBot log (no channel is switched on).");
+          toast(names.length ? "Test sent. It should arrive in a few seconds." : "No channel is switched on, so nobody was told. Switch one on above.");
         }
       } catch (error) {
         toast(error.detail || "The test couldn't be sent.", "error", 7000);

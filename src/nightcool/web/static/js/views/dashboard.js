@@ -196,10 +196,10 @@ function savingsCard(savings) {
       h("strong", null, `$${savings.dollars_saved.toFixed(2)} saved`),
       `, ${savings.kwh_saved.toFixed(1)} kWh of air conditioning avoided. `,
       h("span", { class: "muted" },
-        `Fitted to your house from ${savings.model.sample_count} readings (R² ${savings.model.r_squared.toFixed(2)}).`));
+        "A rough figure: each time you were told to open the windows counts as one evening without air conditioning. It isn't measured in your house."));
   } else {
     body = h("p", { class: "muted" },
-      "BreezeBot is still learning how your house heats and cools. An estimate appears after about a day of readings.");
+      "A rough estimate appears after about a day of readings.");
   }
   return h("section", { class: "card" },
     h("div", { class: "label", style: { marginBottom: "8px" } }, "Savings"),

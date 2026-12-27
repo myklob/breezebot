@@ -55,7 +55,7 @@ function menu(root) {
   page(root, "Settings", "#/",
     prefs.can_save === false
       ? h("div", { class: "notice warn" }, icon("alert", 16),
-          h("span", null, "BreezeBot was started without a config file it can write to, so changes here last only until it restarts."))
+          h("span", null, "BreezeBot was started without a config file it can write to, so nothing you change here can be saved."))
       : null,
     h("nav", { class: "menu", "aria-label": "Settings" },
       item("#/settings/home", "home", "Home", prefs.location?.address || "Where the house is, and how warm it is inside"),
@@ -110,7 +110,7 @@ function indoorCard() {
     const now = state.prefs.indoor;
     remount(card, line("Indoor temperature",
       now.updated_at
-        ? `You set this ${ago(now.updated_at)}. BreezeBot can't measure it, so update it when it changes.`
+        ? `You set this ${ago(now.updated_at)}. BreezeBot works out roughly where it has got to since. Enter it again if that looks wrong.`
         : "What your thermostat says. BreezeBot can't measure it, so it's using a guess until you set it.",
       stepper(now.temperature_f ?? now.default_f ?? 72, { min: 40, max: 100, step: 0.5, label: "indoor temperature" },
         (next) => { value = next; saveIndoor(); })));
@@ -177,7 +177,7 @@ function comfortPage(root) {
   paintPicker();
   paintNumbers();
   page(root, "Comfort", "#/settings",
-    h("p", { class: "subtitle" }, "A preset sets your nightly target and the limits below. Per-day targets are under Weekly schedule."),
+    h("p", { class: "subtitle" }, "A preset sets your nightly target, the comfort floor and the coldest air to let in. Per-day targets are under Weekly schedule."),
     pickerSlot,
     h("h2", { class: "section-title" }, "Fine tuning"),
     numbersSlot,

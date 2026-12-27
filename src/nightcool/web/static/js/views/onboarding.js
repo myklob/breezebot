@@ -228,7 +228,7 @@ export async function renderOnboarding(root, { isCurrent, signOut }) {
 
     1: () => h("div", { class: "step" },
       heading(1, "Where do you", "live?",
-        "We pull the local forecast for this address from the National Weather Service. It isn't shared with anyone else, and you can change it any time."),
+        "We look the address up with the US Census Bureau and get its forecast from the National Weather Service. You can change it any time."),
       // A sign-in link belongs to whoever asked for it, and links get
       // forwarded. Say whose account this is before asking where they live.
       isHosted()
@@ -307,7 +307,7 @@ export async function renderOnboarding(root, { isCurrent, signOut }) {
             await save({ onboarded: true });
             onboardingProgress.clear();
             state.session = { ...state.session, needs_onboarding: false };
-            toast(`All set. Tonight's target is ${fmtNum(todayTarget())}°F.`);
+            toast("All set.");
             go("#/");
           } catch { button.disabled = false; }
         },
@@ -320,11 +320,6 @@ export async function renderOnboarding(root, { isCurrent, signOut }) {
       );
     },
   };
-
-  function todayTarget() {
-    const keys = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-    return state.prefs.schedule[keys[new Date().getDay()]]?.target_f;
-  }
 
   function paint() {
     finishStep = null;
